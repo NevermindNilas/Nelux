@@ -11,7 +11,7 @@ env:
 
 jobs:
   build-macos:
-    # macos-14 is Apple Silicon (arm64). Swap to macos-13 for an x86_64 build.
+    # macos-15 is Apple Silicon (arm64); GitHub retired the macos-14 image.
     runs-on: macos-14
     strategy:
       fail-fast: false
