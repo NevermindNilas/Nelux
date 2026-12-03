@@ -36,6 +36,9 @@ def pytest_runtest_makereport(item, call):
         reason = str(report.longrepr)
         allowed = ("requires a usable presentation timeline" in reason and "test_time_boundary_precision" in report.nodeid)
         allowed |= "fixture codec/profile outside NVDEC matrix" in reason and "nvdec-" in report.nodeid
+        # An NVDEC-only test on a runner with no GPU (the GPU gate runs it).
+        allowed |= ("needs CUDA" in reason and "test_full_iteration_unaffected_nvdec" in report.nodeid
+                    and not torch.cuda.is_available())
         if not allowed:
             report.outcome = "failed"
             report.longrepr = "Unexpected skip in mandatory wheel gate: " + reason
