@@ -2,7 +2,7 @@
 
 > **Purpose**: Enable AI assistants to understand and correctly use Nelux instantly.
 > **Library**: Nelux — High-performance Python video decoding/encoding with GPU acceleration
-> **Version**: 0.24.0
+> **Version**: 0.25.0
 > **License**: AGPL-3.0
 > **Source**: https://github.com/NevermindNilas/NeLux
 
@@ -377,7 +377,9 @@ VideoEncoder(
     width: Optional[int] = None,          # default: 1920
     height: Optional[int] = None,         # default: 1080
     bit_rate: Optional[int] = None,       # default: 4_000_000 (4 Mbps), unless options set a
-                                          #   quality target (crf/qp/cq/global_quality)
+                                          #   quality target (crf/qp/cq/global_quality);
+                                          #   0 = force none, the codec's own default rate
+                                          #   control like ffmpeg without -b:v (x264: CRF 23)
     fps: Optional[float] = None,          # default: 30.0; stored as an exact rational
                                           #   (23.976 -> 24000/1001)
     preset: Optional[Union[int, str]] = None,  # int 1..N mapped per codec, or an
@@ -385,14 +387,22 @@ VideoEncoder(
                                           #   ("medium", "veryfast", "p4", ...)
     cq: Optional[int] = None,             # constant quality (0–51 / 0–63 by codec, lower = better);
                                           #   disables bitrate mode where required
-    pixel_format: Optional[str] = None,   # default: "yuv420p"
+    pixel_format: Optional[str] = None,   # default: "yuv420p"; an unknown name raises ValueError
     options: Optional[Dict[str, str]] = None,  # extra AVOptions, applied AFTER the built-ins
     resize: bool = False,                 # accept any input size, scale to width x height
     resize_filter: str = "bilinear",      # scaling kernel (ffmpeg -sws_flags names)
+    muxer_options: Optional[Dict[str, str]] = None,  # container AVOptions ({"movflags": "+faststart"})
+    filters: Optional[str] = None,        # ffmpeg -vf graph run on every frame ("hqdn3d,scale=1280:720")
+    strict: bool = False,                 # raise on unknown option keys / unsupported pixel_format
     *,
     format: str = "mp4",                  # container for None / file-object destinations
 )
 ```
+
+- `strict=True` raises `RuntimeError` from the constructor, before anything is opened, for an `options` key the encoder does not have (message names the key and the encoder; CLI spellings such as `b:v`, `pix_fmt`, `vf` are not AVOption names), a `muxer_options` key the muxer does not have, and a `pixel_format` that was passed and the encoder cannot take (message lists the ones it takes). Default `False`: such keys are ignored with a warning and the pixel format falls back. A value an option cannot parse raises either way.
+- `muxer_options` are set at construction (a bad value raises there). `{"movflags": "+faststart"}` needs an output path and raises for memory/stream destinations; use `+frag_keyframe+empty_moov` there. `encode_video` and `transcode` forward `strict` and `muxer_options`.
+- `filters` is an ffmpeg `-vf` string (simple graph: one video in, one video out, software filters). It runs AFTER nelux's RGB -> `pixel_format` conversion and BEFORE the codec, so filters see frames in the encoder's pixel format at the constructor's `width` x `height`, pts = frame index in 1/fps, tagged with the encoder's matrix/range; the result is bit-identical to `ffmpeg -i <unfiltered lossless output> -vf <same>`, and `filters="null"` writes the same file as no filters. The graph's sink decides the encoded size (`scale`/`crop`/`pad`; `encode_frame` still takes the constructor's size, the `width`/`height` properties report the sink's) and the frame rate/count (`fps=12` from 24: half the frames, same duration, tagged 12). A format filter appended to the graph returns the encoder's pixel format (and its matrix/range for YUV), so `format=` inside the graph only affects the filters after it. Pixel aspect is tagged only when the graph names one (`setsar`/`setdar`). Frames a filter buffers are flushed at `close()` before the codec is flushed. Frames reach the codec at strictly increasing times: a sink frame timed at or before the last one written, or before zero (`setpts=0.5*PTS`, `setpts=PTS-5`, a filter that repeats a time such as `mestimate`), is dropped like `ffmpeg -fps_mode cfr` drops it (one warning at `close()`), and after a graph ends the stream itself (`trim=end_frame=5`) further `encode_frame` calls are ignored. When the codec falls back to another pixel format (no `strict`), the graph and the encoded size are those for the format it opened with. Constructor errors, before the output is opened: `ValueError` for a string that does not parse, an unknown filter (named), a hardware filter (`hwupload*`, `*_cuda`, `*_vaapi`, ...), other than one video input and one video output (`overlay`, `split`, `color`), no fixed output frame rate, or `filters` with `resize=True`; `RuntimeError` when libavfilter cannot configure the graph. A failure inside the graph during encoding raises from a later `encode_frame` and from `close()`. With `filters` all frames take the CPU convert path: a CUDA tensor is downloaded, the fused CUDA->NVENC path is off, NVENC uploads the filtered host frame. Works with `add_passthrough`, memory/stream destinations, `strict`, image sequences, single images, gray formats; `encode_video` forwards it; `transcode` raises `ValueError` for it. `filters=""` is no filters.
+- Read-only properties `pixel_format` (str), `width`, `height`: what the encoder opened with (a fallback shows here; with `filters`, the size the graph delivers); readable after `close()`.
 
 - GOP length and B-frames are left at each codec's own defaults, as the ffmpeg
   CLI does (since 0.20.0); pin them with `options={"g": "60", "bf": "2"}`.
@@ -623,16 +633,32 @@ set_log_level(LogLevel.debug)        # trace, debug, info, warn, error, critical
 
 ```python
 import nelux
-nelux.__version__                    # "0.24.0"
+nelux.__version__                    # "0.25.0"
 nelux.__cuda_support__               # True if compiled with CUDA
 nelux.__torch_abi__                  # oldest torch this wheel runs under (stable ABI): "2.14"
 nelux.__ffmpeg_version__             # FFmpeg loaded at runtime, e.g. "9.0.2-tas"
 
-from nelux import (get_available_encoders, get_nvenc_encoders,
-                   diagnose_runtime_dlls, probe, probe_cache_clear, suggest_config)
+from nelux import (get_available_encoders, get_nvenc_encoders, describe_encoder,
+                   describe_pixel_format, describe_filter, get_available_filters,
+                   describe_muxer, diagnose_runtime_dlls, probe, probe_cache_clear,
+                   suggest_config)
 
 get_available_encoders()             # [{"name", "long_name", "is_hardware"}, ...]
 get_nvenc_encoders()                 # NVENC-only subset
+describe_encoder("libx264")          # None if not a video encoder here, else {"name", "long_name",
+                                     #   "is_hardware", "pixel_formats": [str] (no hw surface formats;
+                                     #   [] = any), "default_bit_rate": int, "options": [{"name",
+                                     #   "help", "type", "min", "max", "default": str|None,
+                                     #   "constants": [str], "private": bool}]}; opens nothing
+describe_pixel_format("yuv420p10le") # None or {"name", "bits", "components", "is_rgb", "is_gray",
+                                     #   "has_alpha", "is_hwaccel", "chroma": "420"|"422"|"444"|
+                                     #   "411"|"410"|"440"|"", "full_range_default"}
+describe_filter("scale")             # None or {"name", "description", "inputs", "outputs" (-1 =
+                                     #   created from arguments), "video_inputs", "video_outputs",
+                                     #   "is_hardware", "options": [str]}
+get_available_filters()              # [str]: filters with one video input and one video output
+describe_muxer("out.mkv")            # short name, else file name: None or {"name", "long_name",
+                                     #   "extensions": [str], "options": [str]}
 diagnose_runtime_dlls()              # Windows: report missing runtime DLLs
 probe("video.mp4")                   # decode-free metadata dict (cached)
 probe_cache_clear()                  # drop cached probe results
@@ -654,6 +680,8 @@ __all__ = [
     "VideoEncoder",
     "set_log_level", "LogLevel",
     "get_available_encoders", "get_nvenc_encoders",
+    "get_available_filters", "describe_encoder", "describe_pixel_format",
+    "describe_filter", "describe_muxer",
     "probe", "probe_cache_clear", "merge_streams",
     "diagnose_runtime_dlls", "suggest_config",
 ]
@@ -829,6 +857,7 @@ def process_video(input_path, output_path, model):
 
 ## Version History Highlights
 
+- **0.25.0** (2026-12-03): `describe_encoder` / `describe_pixel_format` / `describe_filter` / `get_available_filters` / `describe_muxer` (what the build offers, nothing opened); `VideoEncoder(muxer_options=..., filters=..., strict=...)` (`filters` = an ffmpeg `-vf` graph between the RGB conversion and the codec) and read-only `pixel_format` / `width` / `height`; an unknown `pixel_format` name raises `ValueError` (was yuv420p); `bit_rate=0` forces no bit rate like the ffmpeg CLI without `-b:v` (libx264: CRF 23).
 - **0.24.0** (2026-11-25): `decode_image(s)(region=(left, top, width, height))` — CUDA decodes only the region (nvJPEG ROI); large JPEGs (>512x512x3 decoded bytes and >=128 KiB bitstream) use nvJPEG's GPU Huffman decoder, 1.9-2.4x faster, same pixels; truncated JPEGs whose EXIF thumbnail holds an EOI now raise instead of decoding to gray on CUDA.
 - **0.23.0** (2026-11-04): built on the PyTorch stable ABI (targeting 2.14) — one wheel imports under every torch from 2.14 on (CPU or CUDA build); no torch build tag, no exact-minor check; `import nelux` imports torch itself; `__torch_abi__` is the floor, `"2.14"`; odd-width (854, 1366, ...) CPU RGB decodes no longer read uninitialized memory in the last `width % 8` pixels of each row.
 - **0.22.0** (2026-11-01): PyTorch 2.15.0 / torchvision 0.29.2 (cu132), `215torch` ABI-tagged wheels that refuse to import under another torch minor (stay on 0.21.x for PyTorch 2.14); Python 3.15 wheels on Windows, Linux and macOS alongside 3.13 and 3.14.

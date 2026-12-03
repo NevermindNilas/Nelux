@@ -6,6 +6,9 @@ import torch
 from ._nelux import (FrameIndex as FrameIndex,
     LogLevel as LogLevel, set_log_level as set_log_level, probe as probe,
     get_available_encoders as get_available_encoders, get_nvenc_encoders as get_nvenc_encoders,
+    get_available_filters as get_available_filters, describe_encoder as describe_encoder,
+    describe_pixel_format as describe_pixel_format, describe_filter as describe_filter,
+    describe_muxer as describe_muxer,
     merge_streams as merge_streams, __version__ as __version__, __torch_abi__ as __torch_abi__,
     __cuda_support__ as __cuda_support__, __ffmpeg_version__ as __ffmpeg_version__)
 from ._nelux import VideoReader as _NativeVideoReader

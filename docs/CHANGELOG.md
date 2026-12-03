@@ -1,4 +1,45 @@
 
+### **Version 0.25.0 (2026-12-03)**
+
+- **Encoder introspection.** `nelux.describe_encoder(name)` returns a video
+  encoder's pixel formats, default bit rate and every AVOption that applies
+  to encoding video (type, range, default, named constants, private or
+  generic). `describe_pixel_format`, `describe_filter`,
+  `get_available_filters` and `describe_muxer` do the same for pixel formats,
+  filters and muxers. `None` for an unknown name; nothing is opened, so
+  `h264_nvenc` is described without a GPU.
+- **`VideoEncoder(muxer_options=...)`**: container options such as
+  `{"movflags": "+faststart"}`, set at construction (a bad value raises
+  there). `+faststart` needs an output path and raises for memory and stream
+  destinations.
+- **`VideoEncoder(strict=True)`** raises from the constructor for an `options`
+  key the encoder does not have, a `muxer_options` key the muxer does not
+  have, and a `pixel_format` the encoder cannot take, instead of ignoring the
+  keys and falling back from the format. `encode_video` and `transcode`
+  forward it.
+- **`VideoEncoder(filters=...)`**: an ffmpeg `-vf` filter graph on every
+  frame, between the RGB conversion and the codec, e.g.
+  `filters="hqdn3d,unsharp=5:5:0.8,scale=1280:720"`. Frames match
+  `ffmpeg -vf` over the unfiltered output exactly (frame hashes, bundled CLI),
+  and `filters="null"` writes the same bytes as no filters. The graph decides
+  the encoded size and the frame rate; its output is converted back to the
+  encoder's pixel format. Frames a filter holds are encoded at `close()`. A
+  frame the graph times at or before the last one written (`setpts`) is
+  dropped, as `ffmpeg -fps_mode cfr` drops it, and a graph that ends the
+  stream (`trim`) ends the file.
+  Unparseable graphs, unknown or hardware filters, several inputs or outputs
+  and `filters` with `resize=True` raise from the constructor. Frames are
+  converted on the CPU when it is set; NVENC uploads the filtered frame.
+- **`VideoEncoder.pixel_format`, `.width`, `.height`** report what the encoder
+  opened with (with `filters`, the size the graph delivers).
+- Changed: an unknown `pixel_format` name raises `ValueError` (it became
+  `yuv420p`).
+- Changed: `bit_rate=0` forces no bit rate, like the ffmpeg CLI without
+  `-b:v`: libx264 runs CRF 23, mpeg4 its 200 kb/s default (a rate of zero was
+  written into the context before). `bit_rate=None` is unchanged.
+- Fixed: uint16 RGB frames into `gray` / `gray16le` were clamped to 255 (all
+  white); they are now scaled, and 16-bit gray keeps 16 bits.
+
 ### **Version 0.24.0 (2026-11-25)**
 
 - **Region decoding.** `decode_image` / `decode_images` take

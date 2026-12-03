@@ -74,13 +74,30 @@ class VideoEncoder
                  // An exact frame rate (num, den) in place of `fps`, which
                  // frameRateFromDouble reads as a rate a person typed:
                  // nelux.transcode hands over the source's own rational.
-                 std::optional<std::pair<int, int>> exactFrameRate = std::nullopt);
+                 std::optional<std::pair<int, int>> exactFrameRate = std::nullopt,
+                 // Muxer AVOptions (movflags, ...), set when the output opens.
+                 std::map<std::string, std::string> muxerOptions = {},
+                 // Raise on an option key the encoder or muxer does not have
+                 // and on a pixel format the encoder cannot take, instead of
+                 // ignoring the one and falling back from the other.
+                 bool strict = false,
+                 // An `ffmpeg -vf` graph run on every frame after the RGB
+                 // conversion and before the codec (see runFilters).
+                 std::optional<std::string> filters = std::nullopt);
 
     ~VideoEncoder();
 
     void encodeFrame(nelux::Tensor frame);
     void close();
     nelux::Tensor getEncodedData();
+
+    // What the encoder opened with, which is not always what was asked for:
+    // without `strict` a pixel format the codec cannot take falls back to one
+    // it can. Plain members fixed by the constructor, so no lock, and they
+    // still answer after close().
+    std::string pixelFormatName() const;
+    int encodedWidth() const { return encodedWidth_; }
+    int encodedHeight() const { return encodedHeight_; }
 
     // Check if using hardware encoder. Takes the lifecycle lock: it reads the
     // `encoder` member, which close() swaps out and destroys.
@@ -156,8 +173,35 @@ class VideoEncoder
     bool destinationErrorReported_ = false; // under the GIL
 
     std::unique_ptr<nelux::Encoder> encoder;
+    // The size of the frames encode_frame takes and the RGB conversion
+    // writes. Without `filters` it is also the encoded size.
     int width, height;
+    // What the codec was opened with: width x height, or the size the filter
+    // graph's sink delivers (scale, crop, pad).
+    int encodedWidth_ = 0, encodedHeight_ = 0;
     AVPixelFormat outputPixelFormat;  // Actual pixel format used
+
+    // --- filters= (an ffmpeg -vf graph) --------------------------------------
+    // Frames leave the RGB conversion in outputPixelFormat at width x height,
+    // go through the graph and reach the codec from its sink. Only paths
+    // that hand over such a host frame exist while it is set: the staged and
+    // banded CPU converts (submit thread), the gray and single-image paths
+    // (caller, which then never starts a submit thread). The GPU converts
+    // and the page-locked upload of pool frames are off.
+    //
+    // One thread at a time drives the graph: the submit thread while it
+    // runs, else the caller under lifecycleMu_ (those two paths, and the
+    // flush in closeLocked after the submit thread was joined).
+    struct FilterState;
+    struct FilterStateDelete
+    {
+        void operator()(FilterState* state) const;
+    };
+    std::unique_ptr<FilterState, FilterStateDelete> filter_;
+    // Pushes `frame` (null: end of stream, once) into the graph and encodes
+    // what the sink then holds. The graph takes its own reference; `frame`
+    // stays the caller's. Throws on a graph or codec failure.
+    void runFilters(nelux::Encoder& enc, AVFrame* frame);
     std::string outputPath_;
     bool memoryOutput_ = false;
     nelux::Encoder::MemoryOutput encodedOutput_;

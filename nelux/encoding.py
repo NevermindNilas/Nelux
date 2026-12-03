@@ -126,6 +126,10 @@ def transcode(source, output_path=None, *, format="mp4", start=0.0, end=None,
     for key in ("resize", "resize_filter"):
         if key in encoder_options:
             raise ValueError(f"transcode does not scale; {key}= is not supported")
+    if encoder_options.get("filters"):
+        raise ValueError("transcode sends the decoded frames to the encoder as they are; "
+                         "filters= is not supported (decode with VideoReader and use "
+                         "VideoEncoder(filters=...) to filter)")
     if hasattr(output_path, "write") or output_path is None:
         target = "nelux-memory." + format
     else:

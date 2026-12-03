@@ -5,6 +5,87 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-03
+
+### Added
+
+- **Encoder introspection.** `nelux.describe_encoder(name)` returns a video
+  encoder's pixel formats (hardware surface formats left out), the bit rate
+  its defaults give it, and every AVOption that applies to encoding video
+  with its type, range, default and named constants, the encoder's own
+  options marked apart from the generic ones. `describe_pixel_format(name)`
+  gives a format's depth, component count, chroma layout and whether it is
+  RGB, gray, alpha or a hardware surface; `describe_filter(name)` a filter's
+  pads, options and whether it needs hardware; `get_available_filters()` the
+  one-video-in, one-video-out filters; `describe_muxer(name_or_path)` a
+  muxer's extensions and options. Each returns `None` for a name the build
+  does not have, and none opens anything: `h264_nvenc` is described without a
+  GPU.
+- **`VideoEncoder(muxer_options=...)`.** Container options, such as
+  `{"movflags": "+faststart"}`, which had no way in: the same key in
+  `options` was dropped. They are set at construction, so a value the option
+  cannot take raises there. `+faststart` into a memory or stream destination
+  raises at construction too (the muxer reopens the file by path); it used to
+  be unreachable, and would have failed at `close()`.
+- **`VideoEncoder(strict=True)`.** Raises `RuntimeError` from the constructor
+  for an `options` key the encoder does not have (naming the key and the
+  encoder), a `muxer_options` key the muxer does not have, and a
+  `pixel_format` the encoder cannot take (listing the ones it takes). Without
+  it these are ignored or fall back as before. `encode_video` and `transcode`
+  forward both keywords.
+- **`VideoEncoder(filters=...)`.** An ffmpeg `-vf` filter graph run on every
+  frame, between the encoder's own RGB conversion and the codec:
+  `filters="hqdn3d,unsharp=5:5:0.8,scale=1280:720"`. The filters see frames in
+  the encoder's pixel format, so the output is what `ffmpeg -vf` gives over
+  the unfiltered output: identical frame hashes against the bundled CLI for
+  hqdn3d, unsharp, scale, eq, pad and tmix on ffv1 in yuv420p and yuv444p, for
+  hqdn3d, unsharp and scale in yuv420p10le from uint16 frames, and for
+  atadenoise and fps in yuv420p; `filters="null"` writes the same bytes as no
+  filters. The graph's output decides the encoded size (scale, crop, pad) and
+  the frame rate and count (`fps=12` from 24 fps: half the frames, the same
+  duration, tagged 12 fps); a format filter appended to it returns the
+  encoder's pixel format, matrix and range, so `format=` inside the graph only
+  changes what the next filters see. Frames a filter holds back are encoded at
+  `close()`. Frames are written at increasing times: one the graph times at or
+  before the frame written last, or before zero (`setpts=0.5*PTS`,
+  `setpts=PTS-5`, a filter that repeats a time), is dropped as
+  `ffmpeg -fps_mode cfr` drops it, with one warning at `close()`; a graph that
+  ends the stream itself (`trim`) ends the file there and later frames are
+  ignored. A codec that falls back to another pixel format gets the graph
+  built for that format (an odd `crop` gives a different size for 4:2:0 and
+  4:2:2 frames). Hardware encoders get each filtered frame as a plain copy,
+  so `vflip` and `crop` output can be uploaded. A string that does not parse, an unknown filter, a hardware
+  filter, other than one video input and one video output, or `filters`
+  with `resize=True` raise `ValueError` from the constructor before the output
+  is opened; a graph libavfilter cannot configure raises `RuntimeError`. With
+  `filters` every frame is converted on the CPU: a CUDA tensor is downloaded
+  and NVENC uploads the filtered frame, so the fused CUDA path is off.
+  `encode_video` forwards the keyword; `transcode` refuses it.
+- **`VideoEncoder.pixel_format`, `.width`, `.height`.** What the encoder
+  opened with, so a pixel format fallback can be seen without probing the
+  file. With `filters`, `width` and `height` are the size the graph delivers.
+
+### Changed
+
+- **An unknown `pixel_format` name raises `ValueError`.** A name FFmpeg does
+  not have (`"yuv999p"`, `"yuv444"`) silently became `yuv420p`.
+- **`bit_rate=0` means no forced bit rate**, as with the ffmpeg CLI and no
+  `-b:v`: the codec keeps its own default rate control. libx264 runs CRF 23
+  with the same settings string as `ffmpeg -c:v libx264`. A zero used to be
+  written into the codec context, which was the same thing only for codecs
+  whose own default is zero: mpeg4 now encodes at its 200 kb/s default
+  instead of at a rate of 0. `bit_rate=None` is unchanged (4 Mb/s unless a
+  quality target replaces it).
+- A header that cannot be written reports libav's reason after "Error
+  occurred when writing header".
+
+### Fixed
+
+- **uint16 RGB frames into `gray` / `gray16le`.** They were clamped to 255
+  instead of scaled, so every sample above 255 came out white. 8-bit gray now
+  divides by 257; 16-bit gray keeps the frame's 16 bits (BT.601 luma, a grey
+  pixel keeps its value exactly).
+
 ## [0.24.0] - 2026-11-25
 
 ### Added

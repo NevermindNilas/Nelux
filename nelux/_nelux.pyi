@@ -551,6 +551,9 @@ class VideoEncoder:
             "fast_bilinear", "bilinear", "bicubic", "experimental", "neighbor",
             "area", "bicublin", "gauss", "sinc", "lanczos", "spline",
         ] = "bilinear",
+        muxer_options: Optional[Dict[str, str]] = None,
+        filters: Optional[str] = None,
+        strict: bool = False,
         _memory_output: bool = False,
         _destination: Optional[Any] = None,
         _frame_rate: Optional[Tuple[int, int]] = None,
@@ -565,6 +568,42 @@ class VideoEncoder:
         GOP length and B-frame count are left at the codec's own defaults, as
         the ffmpeg CLI does (libx264: keyint 250, 3 B-frames); pin them with
         options={"g": "...", "bf": "..."}.
+
+        bit_rate=None encodes at 4 Mb/s unless a quality target (cq, or a
+        crf/qp key in options) replaces it. bit_rate=0 forces no bit rate at
+        all, like the ffmpeg CLI without ``-b:v``: the codec keeps its own
+        default rate control (libx264 runs CRF 23).
+
+        pixel_format must be a name FFmpeg knows, else ValueError. A format
+        the encoder cannot take falls back to one it can; the ``pixel_format``
+        property says which.
+
+        muxer_options is a dict of AVOptions for the container, e.g.
+        ``{"movflags": "+faststart"}``. They are set at construction, so a
+        value the option cannot take raises RuntimeError there; a key the
+        muxer does not have is ignored with a warning.
+
+        filters is an ffmpeg ``-vf`` filter graph run on every frame, e.g.
+        ``"hqdn3d,unsharp=5:5:0.8"``, after the encoder's own RGB conversion
+        and before the codec: the filters see frames in the encoder's
+        ``pixel_format`` at ``width`` x ``height``, and what leaves the graph
+        is encoded. ``scale``/``crop``/``pad`` change the encoded size (the
+        ``width``/``height`` properties report it; ``encode_frame`` keeps
+        taking the constructor's size), ``fps`` changes the frame rate, and
+        the graph's output is always converted back to the encoder's pixel
+        format. Frames a filter holds back are encoded at ``close()``. Only a
+        simple graph of software filters (one video input, one video output):
+        anything else raises ValueError from the constructor, a graph
+        libavfilter cannot configure RuntimeError. Frames are then converted
+        on the CPU (a CUDA tensor is downloaded; NVENC uploads the filtered
+        frame). Not with ``resize=True``.
+
+        strict=True raises RuntimeError from the constructor instead of
+        settling things quietly: for an ``options`` key the encoder does not
+        have (the message names the key and the encoder), a ``muxer_options``
+        key the muxer does not have, and a ``pixel_format`` the encoder cannot
+        take (the message lists the ones it takes). ``describe_encoder`` and
+        ``describe_muxer`` list what is accepted.
 
         resize=True lets ``encode_frame`` accept input frames of any spatial
         size and scales them to ``width`` x ``height`` inside the libswscale
@@ -679,6 +718,22 @@ class VideoEncoder:
         """True if using hardware-accelerated encoding (NVENC)."""
         ...
 
+    @property
+    def pixel_format(self) -> str:
+        """The pixel format the encoder opened with (e.g. "yuv420p"); not the
+        one asked for when the encoder could not take that."""
+        ...
+
+    @property
+    def width(self) -> int:
+        """Width of the encoded video in pixels (with ``filters``, the width the graph delivers)."""
+        ...
+
+    @property
+    def height(self) -> int:
+        """Height of the encoded video in pixels (with ``filters``, the height the graph delivers)."""
+        ...
+
 def merge_streams(video_source: str, audio_source: str, output: str) -> None:
     """Stream-copy the primary video and audio tracks from separate files.
 
@@ -721,5 +776,66 @@ def get_nvenc_encoders() -> List[dict]:
     Get a list of available NVENC hardware encoders.
     Returns:
         List[dict]: List of NVENC encoders, e.g. [{'name': 'h264_nvenc', ...}]
+    """
+    ...
+
+def describe_encoder(name: str) -> Optional[Dict[str, Any]]:
+    """
+    Describe a video encoder of this FFmpeg build without opening it; None for
+    a name that is not a video encoder here.
+
+    Keys: ``name``, ``long_name``, ``is_hardware`` (bool), ``pixel_formats``
+    (list[str]: the formats it takes frames in, hardware surface formats left
+    out; empty = any), ``default_bit_rate`` (int: what ``bit_rate=0`` encodes
+    with) and ``options``: one dict per AVOption that applies to encoding
+    video, the encoder's own first, then the generic AVCodecContext ones, each
+    ``{"name", "help", "type", "min", "max", "default", "constants",
+    "private"}``. ``type`` is "int", "int64", "uint", "uint64", "float",
+    "double", "string", "bool", "flags", "rational", "dict", "binary",
+    "duration", "image_size", "video_rate", "pixel_fmt", "sample_fmt",
+    "color", "chlayout" or "other". ``default`` is a str (the constant's name
+    where the value has one) or None. ``constants`` are the named values the
+    option accepts. ``private`` is True for the encoder's own options.
+
+    Nothing is opened: h264_nvenc is described on a machine with no GPU.
+    """
+    ...
+
+def describe_pixel_format(name: str) -> Optional[Dict[str, Any]]:
+    """
+    Describe an FFmpeg pixel format; None for a name FFmpeg does not know.
+
+    Keys: ``name``, ``bits`` (the deepest component), ``components``,
+    ``is_rgb``, ``is_gray``, ``has_alpha``, ``is_hwaccel``, ``chroma`` ("420",
+    "422", "444", "411", "410", "440", or "" for RGB, gray and the rest) and
+    ``full_range_default`` (True for the yuvj* formats).
+    """
+    ...
+
+def describe_filter(name: str) -> Optional[Dict[str, Any]]:
+    """
+    Describe a libavfilter filter; None for a name this build does not have.
+
+    Keys: ``name``, ``description``, ``inputs`` and ``outputs`` (the pads it
+    declares; -1 when it declares none and creates them from its arguments,
+    as concat's inputs and split's outputs), ``video_inputs``,
+    ``video_outputs`` (the declared pads that carry video), ``is_hardware`` (needs a hardware device or works on
+    hardware surfaces) and ``options`` (list[str], its option names).
+    """
+    ...
+
+def get_available_filters() -> List[str]:
+    """Names of the filters with exactly one video input and one video output."""
+    ...
+
+def describe_muxer(name_or_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Describe a muxer by short name ("mp4", "matroska") or, failing that, by
+    output path ("out.mkv"), which is how VideoEncoder picks the container.
+    None when neither matches.
+
+    Keys: ``name``, ``long_name``, ``extensions`` (list[str]) and ``options``
+    (list[str]: the muxer's own options, then the generic format ones that
+    apply to writing; the keys ``VideoEncoder(muxer_options=...)`` accepts).
     """
     ...

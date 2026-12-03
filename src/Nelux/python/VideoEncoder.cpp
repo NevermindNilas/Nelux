@@ -1,10 +1,13 @@
 ﻿#include "python/VideoEncoder.hpp"
+#include "python/EncoderFilters.hpp"
 #include <algorithm>
 #include <array>
 #include <spdlog/spdlog.h>
 #include <cassert>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -354,6 +357,45 @@ namespace
 #endif
 } // namespace
 
+// The filters= graph and what the submit thread needs to drive it.
+struct VideoEncoder::FilterState
+{
+    EncoderFilterGraph graph;
+    nelux::Frame out;            // the sink's frame, unreferenced after each send
+    AVRational encoderTimeBase{0, 1};
+    int64_t nextPts = 0;         // frames pushed: a frame's pts, in 1/frame rate
+    bool finished = false;       // the end of the stream was pushed
+    // The graph ended the stream itself (trim, a select that is over): the
+    // frames that still arrive have no place in the output, as the ffmpeg
+    // CLI stops reading its input there.
+    bool graphEnded = false;
+    // The time of the last frame sent to the codec, in its time base. A sink
+    // frame that is not after it (setpts, a filter that repeats a frame's
+    // time) or that lies before time zero is dropped, as the CLI's constant
+    // frame rate output drops it: the muxer would refuse its packet.
+    int64_t lastPts = -1;
+    int64_t dropped = 0;
+    // Hardware encoders upload the frame plane by plane as one block per
+    // plane, which a sink frame is not after vflip (negative linesize) or
+    // crop (planes inside a larger buffer): those get a copy in the layout
+    // av_frame_get_buffer gives. NELUX_FILTER_COMPACT_FRAMES=1 turns it on
+    // for every encoder (the tests' way to run it without a GPU).
+    bool compactCopy = false;
+    nelux::Frame compact;
+    // The colour description the frames carried before the graph, which the
+    // codec gets back on each filtered frame (ProRes writes it in-band).
+    bool tagsKnown = false;
+    AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
+    AVColorPrimaries primaries = AVCOL_PRI_UNSPECIFIED;
+    AVColorTransferCharacteristic trc = AVCOL_TRC_UNSPECIFIED;
+    AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+};
+
+void VideoEncoder::FilterStateDelete::operator()(FilterState* state) const
+{
+    delete state;
+}
+
     //NOTE --- USED HWC
 VideoEncoder::VideoEncoder(const std::string& filename,
                            std::optional<std::string> codec, std::optional<int> width,
@@ -366,8 +408,17 @@ VideoEncoder::VideoEncoder(const std::string& filename,
                            std::map<std::string, std::string> extraOptions,
                            bool resize, const std::string& resizeFilter, bool memoryOutput,
                            pybind11::object destination,
-                           std::optional<std::pair<int, int>> exactFrameRate)
+                           std::optional<std::pair<int, int>> exactFrameRate,
+                           std::map<std::string, std::string> muxerOptions, bool strict,
+                           std::optional<std::string> filters)
 {
+    // An empty string is "no filters", as None is.
+    const bool filtered = filters && !filters->empty();
+    if (filtered && resize)
+        throw std::invalid_argument(
+            "filters and resize=True cannot be combined: scale inside the graph "
+            "instead (filters=\"scale=W:H\"), where its place among the other "
+            "filters is yours to choose");
     if (exactFrameRate && fps)
         throw std::invalid_argument("pass fps or _frame_rate, not both");
     if (exactFrameRate && (exactFrameRate->first <= 0 || exactFrameRate->second <= 0))
@@ -396,6 +447,8 @@ VideoEncoder::VideoEncoder(const std::string& filename,
                                               presetStr, std::move(extraOptions));
     if (exactFrameRate)
         properties.frameRate = AVRational{exactFrameRate->first, exactFrameRate->second};
+    properties.muxerOptions = std::move(muxerOptions);
+    properties.strict = strict;
 #ifdef NELUX_ENABLE_CUDA
     // RGB frames reach NVENC through the GPU convert in device 0's primary
     // context (encodeCpuFrameOnGpu), so NVENC opens in that context rather
@@ -408,11 +461,45 @@ VideoEncoder::VideoEncoder(const std::string& filename,
             properties.width, properties.height, AV_PIX_FMT_RGB24, properties.pixelFormat,
             properties.colorspace, properties.colorRange);
 #endif
-    this->props = properties;
     this->width = properties.width;
     this->height = properties.height;
+
+    // The graph's sink decides what the codec opens with: the size (scale,
+    // crop, pad), the frame rate (fps) and the pixel aspect. Built once here
+    // to learn them, for frames in the requested pixel format, and again
+    // below for the format the codec really opened with.
+    EncoderFilterSource filterSource;
+    filterSource.width = properties.width;
+    filterSource.height = properties.height;
+    filterSource.frameRate = properties.frameRate;
+    filterSource.colorspace = properties.colorspace;
+    filterSource.range = properties.colorRange;
+    const auto probeFilters = [&]
+    {
+        filterSource.format = properties.pixelFormat;
+        const EncoderFilterGraph probe =
+            buildEncoderFilterGraph(*filters, filterSource, properties.pixelFormat);
+        if (probe.frameRate.num <= 0 || probe.frameRate.den <= 0)
+            throw std::invalid_argument(
+                "filters '" + *filters + "' leave the output without a fixed frame rate, "
+                "and VideoEncoder writes a constant one; end the graph with fps=N");
+        properties.width = probe.width;
+        properties.height = probe.height;
+        properties.frameRate = probe.frameRate;
+        // A pixel aspect the graph names (setsar, setdar) is handed to the
+        // encoder, as the ffmpeg CLI hands it; "aspect" is the AVCodecContext
+        // option for it. Without one the frames carry none, filtered or not.
+        const AVRational sar = probe.sampleAspectRatio;
+        if (sar.num > 0 && sar.den > 0)
+            properties.extraOptions.try_emplace(
+                "aspect", std::to_string(sar.num) + "/" + std::to_string(sar.den));
+    };
+    if (filtered)
+        probeFilters();
+    this->props = properties;
     this->outputPixelFormat = properties.pixelFormat;
 
+    const auto openEncoder = [&]
     {
         // Opening the codec takes 30-150 ms for NVENC, about 350 ms for
         // libsvtav1 at 4K and 550 ms for h264_qsv, all of which stalled every
@@ -431,6 +518,57 @@ VideoEncoder::VideoEncoder(const std::string& filename,
             nogil.emplace();
         encoder = std::make_unique<nelux::Encoder>(filename, properties, memoryOutput_,
                                                    outputSink_);
+    };
+    // Closes an encoder that will not be used and takes its file with it.
+    // No frame was written, so the header has not gone out either: abandon()
+    // keeps a caller's own stream empty, where a plain close would write a
+    // header and a trailer ahead of the encoder opened next.
+    const auto discardEncoder = [&]
+    {
+        {
+            std::optional<pybind11::gil_scoped_release> nogil;
+            if (PyGILState_Check())
+                nogil.emplace();
+            encoder->abandon();
+            encoder.reset();
+        }
+        if (!memoryOutput_ && !destination_)
+        {
+            // Nelux paths are UTF-8; a narrow path is read in the ANSI code
+            // page on Windows and would miss (or name another file).
+            std::error_code ignored;
+            std::filesystem::remove(
+                std::filesystem::path(std::u8string(filename.begin(), filename.end())),
+                ignored);
+        }
+    };
+    openEncoder();
+    if (filtered && encoder->Properties().pixelFormat != properties.pixelFormat)
+    {
+        // The codec fell back to another pixel format (strict is off), and
+        // the size the graph gives depends on the format it is fed: an odd
+        // crop is 100x60 for 4:2:0 frames and 100x61 for 4:2:2 ones. Probe
+        // again for the format the frames will really have and, where the
+        // size differs, open the codec for that one.
+        const int openedWidth = properties.width;
+        const int openedHeight = properties.height;
+        const AVRational openedRate = properties.frameRate;
+        properties.pixelFormat = encoder->Properties().pixelFormat;
+        try
+        {
+            probeFilters();
+        }
+        catch (...)
+        {
+            discardEncoder();
+            throw;
+        }
+        if (properties.width != openedWidth || properties.height != openedHeight ||
+            av_cmp_q(properties.frameRate, openedRate) != 0)
+        {
+            discardEncoder();
+            openEncoder();
+        }
     }
 
     // Re-read what the encoder actually opened with. NVENC may have changed the
@@ -441,6 +579,44 @@ VideoEncoder::VideoEncoder(const std::string& filename,
     // has to be the post-open truth rather than the pre-open request.
     this->props = encoder->Properties();
     this->outputPixelFormat = props.pixelFormat;
+    encodedWidth_ = props.width;
+    encodedHeight_ = props.height;
+    if (filtered)
+    {
+        // The graph the frames go through: fed what the RGB conversion
+        // writes (the opened pixel format, matrix and range) and ending in
+        // that same format, so the codec gets what it was opened for.
+        filterSource.format = outputPixelFormat;
+        filterSource.colorspace = props.colorspace;
+        filterSource.range = props.colorRange;
+        std::unique_ptr<FilterState, FilterStateDelete> state(new FilterState);
+        try
+        {
+            state->graph = buildEncoderFilterGraph(*filters, filterSource, outputPixelFormat);
+            const EncoderFilterGraph& g = state->graph;
+            if (g.width != props.width || g.height != props.height ||
+                g.format != outputPixelFormat || av_cmp_q(g.frameRate, props.frameRate) != 0)
+                throw std::runtime_error(
+                    "filters '" + *filters + "' give " + std::to_string(g.width) + "x" +
+                    std::to_string(g.height) + " frames for " + pixelFormatName() +
+                    " input, not the " + std::to_string(props.width) + "x" +
+                    std::to_string(props.height) + " the encoder was opened with");
+        }
+        catch (...)
+        {
+            state.reset();
+            discardEncoder();
+            throw;
+        }
+        state->encoderTimeBase = encoder->videoTimeBase();
+        const char* forceCompact = std::getenv("NELUX_FILTER_COMPACT_FRAMES");
+        const AVCodec* opened = avcodec_find_encoder_by_name(props.codec.c_str());
+        state->compactCopy =
+            nvenc::isNvencCodec(props.codec) ||
+            (opened && (opened->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID))) ||
+            (forceCompact && forceCompact[0] == '1');
+        filter_ = std::move(state);
+    }
     // A plain still-image path cannot use image2's numbered multi-frame
     // output. Keep its one frame on the caller thread instead of creating the
     // video fan-out pool (several AVFrames and five threads for one image).
@@ -558,15 +734,17 @@ nelux::Encoder::EncodingProperties VideoEncoder::inferEncodingProperties(
     // Parse pixel format string
     if (pixelFormat.has_value())
     {
+        // A name FFmpeg does not know used to become yuv420p without a
+        // word, so a typo ("yuv420p10bit", "yuv444") encoded 8-bit 4:2:0.
         AVPixelFormat fmt = av_get_pix_fmt(pixelFormat->c_str());
-        if (fmt != AV_PIX_FMT_NONE)
-        {
-            props.pixelFormat = fmt;
-        }
-        else
-        {
-            props.pixelFormat = AV_PIX_FMT_YUV420P;
-        }
+        if (fmt == AV_PIX_FMT_NONE)
+            throw std::invalid_argument(
+                "Unknown pixel_format '" + *pixelFormat +
+                "'. Use an FFmpeg pixel format name such as yuv420p, yuv420p10le or "
+                "yuv444p; nelux.describe_encoder(codec)[\"pixel_formats\"] lists what an "
+                "encoder takes.");
+        props.pixelFormat = fmt;
+        props.pixelFormatGiven = true;
     }
     else
     {
@@ -640,6 +818,12 @@ nelux::Encoder::EncodingProperties VideoEncoder::inferEncodingProperties(
     }
 
     return props;
+}
+
+std::string VideoEncoder::pixelFormatName() const
+{
+    const char* name = av_get_pix_fmt_name(outputPixelFormat);
+    return name ? name : "";
 }
 
 bool VideoEncoder::isHardwareEncoder() const
@@ -1394,6 +1578,11 @@ void VideoEncoder::encodeStillImageDirect(nelux::Tensor& frame,
         }
     }
 
+    if (filter_)
+    {
+        runFilters(*encoder, image.get());
+        return;
+    }
     if (!encoder->encodeFrame(image))
         throw std::runtime_error("Failed to encode still image");
 }
@@ -1463,7 +1652,10 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
                     width, height, pf, AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_JPEG,
                     inW, inH, resizeFlags_);
         grayRgbConverter_->convert(f, g.data_ptr(), srcGrayFmt);
-        encoder->encodeFrame(f);
+        if (filter_)
+            runFilters(*encoder, f.get());
+        else
+            encoder->encodeFrame(f);
         return;
     }
 
@@ -1511,14 +1703,54 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
         // for full precision. The channel count has to be honoured here -- a
         // hardcoded 3 turned a documented "alpha is dropped" case into an
         // internal reshape error that also left the encoder half-started.
+        //
+        // A uint16 frame is 0-65535, as everywhere else in this encoder (it
+        // used to be clamped to 255 here, so nearly every sample came out
+        // white): it is narrowed by 257 for 8-bit gray, and reaches 16-bit
+        // gray through RGB48 at full precision. int16/int32/int64 stay the
+        // documented 0-255 levels.
         nelux::Tensor rgb = frame;
+        bool deepRgb = false;
         if (rgb.is_floating_point())
             rgb = (rgb.to(nelux::kFloat32) * 255.0f).clamp(0, 255).to(nelux::kUInt8);
+        else if (rgb.scalar_type() == nelux::ScalarType::UInt16)
+        {
+            if (is16)
+                deepRgb = true;
+            else
+                rgb = (rgb.to(nelux::kFloat32) / 257.0f).clamp(0, 255).to(nelux::kUInt8);
+        }
         else if (rgb.dtype() != nelux::kUInt8)
             rgb = rgb.clamp(0, 255).to(nelux::kUInt8);
         const int64_t ch =
             (rgb.numel() == static_cast<int64_t>(inW) * inH * 4) ? 4 : 3;
         rgb = rgb.reshape({inH, inW, ch}).contiguous();
+        if (deepRgb && inW == width && inH == height)
+        {
+            // Luma at the frame's own 16 bits, with the BT.601 weights
+            // swscale's RGB->gray uses for the 8-bit frames below (through
+            // swscale's 16-bit range conversion a mid grey came out 128
+            // codes off). A grey pixel (R=G=B) keeps its value exactly.
+            const uint16_t* src = rgb.data_ptr<uint16_t>();
+            for (int r = 0; r < height; ++r)
+            {
+                uint8_t* row = dst + static_cast<size_t>(r) * stride;
+                const uint16_t* srow = src + static_cast<size_t>(r) * width * ch;
+                for (int col = 0; col < width; ++col)
+                {
+                    const uint16_t* px = srow + static_cast<size_t>(col) * ch;
+                    const long y = std::lround(0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]);
+                    const uint16_t v = static_cast<uint16_t>(std::clamp(y, 0L, 65535L));
+                    if (isBE) { row[2 * col] = v >> 8; row[2 * col + 1] = v & 0xFF; }
+                    else      { row[2 * col] = v & 0xFF; row[2 * col + 1] = v >> 8; }
+                }
+            }
+            if (filter_)
+                runFilters(*encoder, f.get());
+            else
+                encoder->encodeFrame(f);
+            return;
+        }
         // Built with the (locked) input size; when resize is off inW/inH equal
         // width/height and this is the converter it always was. Shared with
         // the resized single-channel path above — convert() rebuilds its
@@ -1530,11 +1762,16 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
                     inW, inH, resizeFlags_);
         // convert() rebuilds its cached context when the source format changes,
         // so a session mixing 3- and 4-channel frames stays correct.
-        grayRgbConverter_->convert(f, rgb.data_ptr<uint8_t>(),
-                                   ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24);
+        grayRgbConverter_->convert(
+            f, rgb.data_ptr(),
+            deepRgb ? (ch == 4 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGB48LE)
+                    : (ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24));
     }
 
-    encoder->encodeFrame(f);
+    if (filter_)
+        runFilters(*encoder, f.get());
+    else
+        encoder->encodeFrame(f);
 }
 
 void VideoEncoder::startEncodeWorkersIfNeeded()
@@ -1623,7 +1860,10 @@ void VideoEncoder::ensureFramePools()
     // libmfx's contiguous planes), so the submit thread hands it over
     // without a copy. swapInPooledBuffer keeps the layout: it moves every
     // plane by the same offset.
-    const auto& layout = encoder->directInputLayout();
+    // Not for frames a filter graph takes: they are the graph's input, at
+    // the input size, and the codec gets the sink's frames instead.
+    static const nelux::Encoder::DirectInputLayout plainLayout;
+    const auto& layout = filter_ ? plainLayout : encoder->directInputLayout();
     stagingPool.reserve(poolSize);
     yuvPool.reserve(poolSize);
     for (size_t i = 0; i < poolSize; ++i)
@@ -1654,7 +1894,9 @@ void VideoEncoder::ensureFramePools()
         f->get()->color_trc = props.colorTrc;
         f->get()->color_range = props.colorRange;
         std::copy(layout.linesize, layout.linesize + 4, f->get()->linesize);
-        f->allocateBuffer(32);
+        // A filter's SIMD may want the CPU's widest alignment (0 = that),
+        // as the frames libavfilter allocates for itself have.
+        f->allocateBuffer(filter_ ? 0 : 32);
         if (layout.contiguousPlanes &&
             av_image_fill_pointers(f->get()->data, outputPixelFormat, height,
                                    f->get()->data[0], f->get()->linesize) < 0)
@@ -1672,7 +1914,8 @@ void VideoEncoder::ensureFramePools()
     if (const AVBufferRef* b = yuvPool.front()->get()->buf[0])
         yuvBufferPool.reset(av_buffer_pool_init(b->size, av_buffer_allocz));
 #ifdef NELUX_ENABLE_CUDA
-    if (encoder->sharedCudaStream() && encoder->getHwFramesCtx())
+    // (The graph's frames are not these, so there is nothing to pin.)
+    if (!filter_ && encoder->sharedCudaStream() && encoder->getHwFramesCtx())
         pinYuvPool();
 #endif
     framePoolsReady_ = true;
@@ -1871,8 +2114,145 @@ void VideoEncoder::prepareYuvForWrite(AVFrame* yuv)
     nelux::clearFramePadding(yuv);
 }
 
+void VideoEncoder::runFilters(nelux::Encoder& enc, AVFrame* frame)
+{
+    FilterState& f = *filter_;
+    if (f.finished)
+    {
+        if (frame)
+            throw std::runtime_error("filters: a frame arrived after the end of the stream");
+        return;
+    }
+
+    int ret = 0;
+    if (frame && f.graphEnded)
+        return;
+    if (frame)
+    {
+        if (!f.tagsKnown)
+        {
+            f.colorspace = frame->colorspace;
+            f.primaries = frame->color_primaries;
+            f.trc = frame->color_trc;
+            f.range = frame->color_range;
+            f.tagsKnown = true;
+        }
+        // What the graph's source was configured with. The matrix and range
+        // are the frame's own for a YUV format; RGB and gray carry the ones
+        // libavfilter fixes for them, so nothing is "changed on the fly".
+        frame->colorspace = f.graph.srcColorspace;
+        frame->color_range = f.graph.srcRange;
+        frame->sample_aspect_ratio = AVRational{0, 1};
+        // Frame n of the stream at n ticks of 1/frame rate, one tick long.
+        frame->pts = f.nextPts++;
+        frame->duration = 1;
+        // KEEP_REF: the graph takes a reference of its own and the frame
+        // (a pool frame, recycled once the graph and codec let go of its
+        // buffer -- see prepareYuvForWrite) stays the caller's.
+        ret = av_buffersrc_add_frame_flags(f.graph.src, frame,
+                                           AV_BUFFERSRC_FLAG_KEEP_REF | AV_BUFFERSRC_FLAG_PUSH);
+        if (ret == AVERROR_EOF)
+            f.graphEnded = true; // what the sink still holds is read below
+        else if (ret < 0)
+            throw std::runtime_error("filters: the graph did not take frame " +
+                                     std::to_string(f.nextPts - 1) + ": " + errorToString(ret));
+    }
+    else
+    {
+        // End of stream at the time the next frame would have had, so a
+        // filter that pads or drops by time (fps) sees the last frame's
+        // full length, and those that hold frames back (lookahead, temporal
+        // denoisers, deinterlacers) hand them over.
+        f.finished = true;
+        ret = av_buffersrc_close(f.graph.src, f.nextPts, AV_BUFFERSRC_FLAG_PUSH);
+        if (ret < 0 && ret != AVERROR_EOF)
+            throw std::runtime_error("filters: could not flush the graph: " +
+                                     errorToString(ret));
+    }
+
+    AVFrame* out = f.out.get();
+    for (;;)
+    {
+        ret = av_buffersink_get_frame(f.graph.sink, out);
+        if (ret == AVERROR_EOF)
+            f.graphEnded = true;
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+            break;
+        if (ret < 0)
+            throw std::runtime_error("filters: the graph failed after " +
+                                     std::to_string(f.nextPts) + " frame(s): " +
+                                     errorToString(ret));
+        struct Unref
+        {
+            AVFrame* frame;
+            ~Unref() { av_frame_unref(frame); }
+        } unref{out};
+        if (out->width != encodedWidth_ || out->height != encodedHeight_ ||
+            out->format != outputPixelFormat)
+            throw std::runtime_error(
+                "filters: the graph's output changed to " + std::to_string(out->width) + "x" +
+                std::to_string(out->height) + " mid-stream; the encoder was opened for " +
+                std::to_string(encodedWidth_) + "x" + std::to_string(encodedHeight_));
+        // The sink counts in its own time base (1/12 after fps=12); the
+        // codec's is 1/its frame rate, which is the sink's rate.
+        // A frame without a time is the one after the last.
+        const int64_t pts = out->pts == AV_NOPTS_VALUE
+                                ? f.lastPts + 1
+                                : av_rescale_q(out->pts, f.graph.timeBase, f.encoderTimeBase);
+        if (pts <= f.lastPts)
+        {
+            // Not after the last frame written (or before time zero): the
+            // codec and the muxer take strictly increasing times only, and
+            // handing it on lost this packet or a later one without a word.
+            // Dropped here instead, as `ffmpeg -fps_mode cfr` drops it.
+            ++f.dropped;
+            continue;
+        }
+        f.lastPts = pts;
+        out->pts = pts;
+        // As an unfiltered frame reaches the codec: no duration (the muxer
+        // stamps one frame), no picture type, and the colour description the
+        // converted frames were tagged with.
+        out->duration = 0;
+        out->pict_type = AV_PICTURE_TYPE_NONE;
+        out->colorspace = f.colorspace;
+        out->color_primaries = f.primaries;
+        out->color_trc = f.trc;
+        out->color_range = f.range;
+        if (f.compactCopy)
+        {
+            AVFrame* c = f.compact.get();
+            if (!c->buf[0] || !av_frame_is_writable(c) || c->width != out->width ||
+                c->height != out->height || c->format != out->format)
+            {
+                av_frame_unref(c);
+                c->format = out->format;
+                c->width = out->width;
+                c->height = out->height;
+                if (av_frame_get_buffer(c, 0) < 0)
+                    throw std::runtime_error("filters: could not allocate a frame");
+            }
+            // copy_props appends side data: the reused frame must drop the
+            // previous frame's first, or it grows with every frame.
+            av_frame_side_data_free(&c->side_data, &c->nb_side_data);
+            if (av_frame_copy(c, out) < 0 || av_frame_copy_props(c, out) < 0)
+                throw std::runtime_error("filters: could not copy a filtered frame");
+            if (!enc.encodeFrame(f.compact))
+                throw std::runtime_error("Failed to encode a filtered frame");
+            continue;
+        }
+        if (!enc.encodeFrame(f.out))
+            throw std::runtime_error("Failed to encode a filtered frame");
+    }
+}
+
 void VideoEncoder::submitYuvFrame(nelux::Frame* yuv)
 {
+    if (filter_)
+    {
+        runFilters(*encoder, yuv->get());
+        return;
+    }
 #ifdef NELUX_ENABLE_CUDA
     if (auto it = pinnedYuv_.find(yuv->get());
         it != pinnedYuv_.end() && yuv->get()->buf[0] == it->second.buffer)
@@ -2132,7 +2512,9 @@ bool VideoEncoder::encodeCudaFrame(const nelux::Tensor& frame, AVPixelFormat src
     // filter (resize_filter changes swscale's same-size taps even with
     // resize off) and a converter that passed its self-test.
     const bool hw = encoder->isHardwareEncoder();
-    if (inW != width || inH != height || (!hw && resizeFlags_ != SWS_BILINEAR) ||
+    // Filters run on host frames: the tensor stages through the CPU convert
+    // and an NVENC encoder uploads the filtered frame (Encoder::encodeFrame).
+    if (filter_ || inW != width || inH != height || (!hw && resizeFlags_ != SWS_BILINEAR) ||
         (hw && !encoder->getHwFramesCtx()))
         return false;
     // At an odd width into horizontally subsampled 8- to 10-bit planes the CPU
@@ -2486,8 +2868,9 @@ bool VideoEncoder::encodeCpuFrameOnGpu(const nelux::Tensor& frame,
     // size. At an odd size NVENC also codes a padding column/row, which the
     // CPU path's upload takes from swscale's row tail and a slot leaves
     // undefined.
-    if (cpuOnGpuFailed_ || !encoder->isHardwareEncoder() || !encoder->getHwFramesCtx() ||
-        inW != width || inH != height || resizeFlags_ != SWS_BILINEAR || ((width | height) & 1))
+    // Nor with filters, which need the converted frame on the host.
+    if (filter_ || cpuOnGpuFailed_ || !encoder->isHardwareEncoder() ||
+        !encoder->getHwFramesCtx() || inW != width || inH != height || resizeFlags_ != SWS_BILINEAR || ((width | height) & 1))
         return false;
     // At every size: paired in one process on an RTX 3090, the slot path
     // runs within 0.2-0.5% of the upload path's fps at 1440p and 4K (h264,
@@ -2952,12 +3335,44 @@ void VideoEncoder::closeLocked()
         // than an active check.
         assert(!PyGILState_Check() &&
                "closeLocked() must run under lifecycleMu_ with the GIL dropped");
+        bool failed = false;
         {
             // A worker error not yet raised counts like one encode_frame raised.
             std::lock_guard<std::mutex> lk(mu);
             if (workerError)
+            {
                 enc->markFailed();
+                failed = true;
+            }
         }
+        // Every frame is in the graph by now (the submit thread is joined):
+        // push the end of the stream and encode what the filters held back,
+        // before the codec itself is flushed. Not after a failure, which may
+        // have been the graph's. An error here is raised below, once the
+        // file is finalised like any other close.
+        if (filter_ && !failed)
+        {
+            try
+            {
+                if (filter_->nextPts > 0)
+                    runFilters(*enc, nullptr);
+                if (filter_->dropped > 0)
+                    NELUX_WARN(
+                        "filters: {} frame(s) the graph gave a time not after the frame "
+                        "before them (or before time zero) were dropped; VideoEncoder "
+                        "writes frames at increasing times, as ffmpeg -fps_mode cfr does",
+                        filter_->dropped);
+            }
+            catch (...)
+            {
+                enc->markFailed();
+                std::lock_guard<std::mutex> lk(mu);
+                if (!workerError)
+                    workerError = std::current_exception();
+            }
+        }
+        // Frees the graph and the frames its filters still hold.
+        filter_.reset();
         enc->close();
         if (memoryOutput_) encodedOutput_ = enc->takeOutput();
         enc.reset();

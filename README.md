@@ -594,6 +594,9 @@ VideoEncoder(
     options: dict[str, str] | None = None,  # extra AVOptions, applied last
     resize: bool = False,              # scale any input size to width x height
     resize_filter: str = "bilinear",
+    muxer_options: dict[str, str] | None = None,  # container AVOptions: {"movflags": "+faststart"}
+    filters: str | None = None,        # ffmpeg -vf graph on every frame: "hqdn3d,scale=1280:720"
+    strict: bool = False,              # raise on unknown option keys / unsupported pixel_format
     *,
     format: str = "mp4",               # container when there is no file name
 )
@@ -601,8 +604,10 @@ VideoEncoder(
 
 Methods: `encode_frame(frame)`, `add_passthrough(source, audio=True,
 subtitles=True, start=0.0, end=None, allow_transcode=True)`, `close()` (or use
-it as a context manager), `get_encoded_data()` (memory output), and
-`is_hardware_encoder`.
+it as a context manager), `get_encoded_data()` (memory output). Read-only
+properties: `is_hardware_encoder`, and `pixel_format`, `width`, `height` (what
+the encoder opened with). `bit_rate=0` forces no bit rate, like the ffmpeg CLI
+without `-b:v`.
 
 ### Module functions
 
@@ -622,6 +627,11 @@ nelux.samplers.clips_at_indices / clips_at_regular_indices / clips_at_random_ind
 nelux.suggest_config(path=None)           # recommended (convert_workers, prefetch), never applied
 nelux.get_available_encoders()            # [{"name", "long_name", "is_hardware"}, ...]
 nelux.get_nvenc_encoders()
+nelux.describe_encoder("libx264")         # pixel formats, default bit rate, AVOptions; None if unknown
+nelux.describe_pixel_format("yuv420p10le")  # bits, components, chroma, rgb/gray/alpha/hwaccel
+nelux.describe_filter("scale")            # pads, options, is_hardware
+nelux.get_available_filters()             # filters with one video input and one video output
+nelux.describe_muxer("out.mkv")           # by short name or path: extensions, options
 nelux.set_log_level(nelux.LogLevel.debug)
 nelux.diagnose_runtime_dlls()             # Windows: report DLLs that failed to load
 

@@ -781,6 +781,9 @@ VideoEncoder(
     options: Optional[Dict[str, str]] = None,
     resize: bool = False,
     resize_filter: str = "bilinear",
+    muxer_options: Optional[Dict[str, str]] = None,
+    filters: Optional[str] = None,
+    strict: bool = False,
 )
 ```
 
@@ -798,6 +801,140 @@ VideoEncoder(
 | `options` | `dict[str, str]` | `None` | Extra AVOption pairs applied **after** the built-in options, so they override them: `options={"tune": "film", "x264-params": "ref=3"}` |
 | `resize` | `bool` | `False` | Accept input frames of any size and scale them to `width`×`height` |
 | `resize_filter` | `str` | `"bilinear"` | Scaling kernel for the encoder-side resize (ffmpeg `-sws_flags` names) |
+| `muxer_options` | `dict[str, str]` | `None` | AVOption pairs for the container: `muxer_options={"movflags": "+faststart"}`. Set at construction, so a value the option cannot take raises there |
+| `filters` | `str` | `None` | An ffmpeg `-vf` filter graph run on every frame between the RGB conversion and the codec: `filters="hqdn3d,unsharp=5:5:0.8"` (see [Filters](#filters)) |
+| `strict` | `bool` | `False` | Raise instead of ignoring an unknown `options` / `muxer_options` key or falling back from a `pixel_format` the encoder cannot take (see below) |
+
+**`bit_rate=0` forces no bit rate.** Like the ffmpeg CLI without `-b:v`, the
+codec keeps its own default rate control: libx264 and libx265 run their default
+CRF, mpeg4 its 200 kb/s. `bit_rate=None` is the 4 Mb/s default described above.
+`nelux.describe_encoder(codec)["default_bit_rate"]` is the rate `0` leaves in
+place.
+
+**Pixel formats.** `pixel_format` must be a name FFmpeg knows; anything else
+raises `ValueError`. A format the encoder cannot take (libx264 with `rgb24`,
+libsvtav1 with `yuv444p10le`) falls back to one it can. The read-only
+properties `encoder.pixel_format`, `encoder.width` and `encoder.height` report
+what the encoder opened with, and stay readable after `close()`. With
+`filters`, `width` and `height` are the size the graph delivers.
+
+### Strict Mode and Muxer Options
+
+By default an `options` key the encoder does not have is dropped (with a
+warning the logger shows at `LogLevel.warn`), and so are CLI spellings that are
+not AVOption names: `b:v`, `crf:v`, `pix_fmt`, `vf`. With `strict=True` the
+constructor raises `RuntimeError` instead, before it opens anything:
+
+```python
+VideoEncoder("out.mp4", codec="libx264", options={"b:v": "500k"}, strict=True)
+# RuntimeError: options: 'b:v' is not an option of the libx264 encoder ...
+
+VideoEncoder("out.mkv", codec="libsvtav1", pixel_format="yuv444p10le", strict=True)
+# RuntimeError: The libsvtav1 encoder does not take pixel_format 'yuv444p10le'.
+#               It takes: yuv420p, yuv420p10le ...
+
+VideoEncoder("out.mp4", codec="libx264", muxer_options={"faststart": "1"}, strict=True)
+# RuntimeError: muxer_options: 'faststart' is not an option of the mp4 muxer ...
+```
+
+`strict` holds the encoder only to a `pixel_format` that was passed: with none,
+`codec="prores_ks"` or a `.png` path still opens with the codec's own format.
+A value an option cannot parse (`options={"preset": "warpspeed"}`,
+`muxer_options={"movflags": "+nosuchflag"}`) raises with or without `strict`.
+
+```python
+# moov atom ahead of the media, as `ffmpeg -movflags +faststart` writes it
+with VideoEncoder("out.mp4", codec="libx264", width=1920, height=1080,
+                  muxer_options={"movflags": "+faststart"}) as enc:
+    ...
+```
+
+`+faststart` needs an output path: the muxer reopens the finished file to move
+its index, so a memory or stream destination raises at construction. Use
+`{"movflags": "+frag_keyframe+empty_moov"}` for a streamable MP4 there.
+`encode_video` and `transcode` forward `strict` and `muxer_options`.
+
+### Filters
+
+`filters` takes what the ffmpeg CLI takes after `-vf`: a chain of libavfilter
+filters, applied to every frame.
+
+```python
+with VideoEncoder("out.mp4", codec="libx264", width=1920, height=1080, fps=24,
+                  filters="hqdn3d=2:1:3:3,unsharp=5:5:0.6,scale=1280:720") as enc:
+    print(enc.width, enc.height, enc.pixel_format)   # 1280 720 yuv420p
+    for frame in frames:                              # still 1920x1080 RGB tensors
+        enc.encode_frame(frame)
+```
+
+**Where the graph sits.** After the encoder's own RGB conversion and before
+the codec. The filters therefore see what `ffmpeg -i unfiltered.mkv -vf ...`
+would see: frames in the encoder's `pixel_format` (`yuv420p` unless you pass
+one, 10-bit when you ask for a 10-bit format and send uint16 or float), at the
+constructor's `width` x `height`, one per `encode_frame` at `fps`, carrying the
+encoder's matrix and range. Encoding without `filters` into a lossless codec
+and running the CLI's `-vf` over that file gives the same frames, bit for bit;
+`filters="null"` writes the same file as no filters at all.
+
+**What the graph decides.**
+
+- *Size.* `scale`, `crop`, `pad`, `hstack` after a `split`: the graph's output
+  size is the encoded size. `encoder.width` / `encoder.height` report it;
+  `encode_frame` keeps taking frames of the constructor's size.
+- *Frame rate and count.* `fps=12` halves a 24 fps stream: the output is
+  tagged 12 fps, holds half the frames and lasts as long. `fps=48` doubles it.
+  A filter that drops frames without declaring a new rate (`mpdecimate`) leaves
+  the survivors at their original times.
+  Frames are written at increasing times only: one the graph times at or
+  before the frame written last, or before zero (`setpts=0.5*PTS`,
+  `setpts=PTS-5`, a filter that repeats a time), is dropped, as
+  `ffmpeg -fps_mode cfr` drops it, and `close()` logs how many. A graph that
+  ends the stream itself (`trim=end_frame=5`) ends the file there; frames sent
+  after that are ignored.
+- *Pixel aspect.* Frames enter with none (as an image or raw input has none
+  for the CLI), so a `scale` alone tags none. `setsar` / `setdar` in the graph
+  name one and it reaches the stream.
+- *Not the pixel format.* A `format=` inside the graph (or a filter that only
+  works in another format, where libavfilter inserts a conversion itself)
+  changes what the *following filters* see. A format filter appended to the
+  graph's end converts back to the encoder's pixel format, matrix and range,
+  so the codec always gets what it was opened with and `encoder.pixel_format`
+  is unchanged. Inserted conversions use bicubic, like the CLI's.
+
+**Frames a filter holds back** (temporal denoisers, deinterlacers, `tmix`,
+`reverse`) are flushed into the codec at `close()`, before the codec itself is
+flushed: frames in equals frames out unless the graph changes the count.
+
+**What is refused**, by the constructor and before the output is opened:
+
+| Graph | Raises |
+|-------|--------|
+| does not parse, or a filter option is wrong | `ValueError` |
+| names a filter this build does not have | `ValueError` (the filter is named) |
+| leaves other than one video input and one video output open (`overlay`, `split`, a source such as `color`, an audio filter) | `ValueError` |
+| uses a hardware filter (`hwupload*`, `*_cuda`, `*_vaapi`, `*_qsv`, `*_vulkan`, `*_opencl`, `*_npp`) | `ValueError` |
+| leaves the output without a fixed frame rate | `ValueError` |
+| cannot be configured for these frames (a crop larger than the frame) | `RuntimeError`, with libavfilter's own message on stderr |
+| together with `resize=True` | `ValueError`: scale in the graph |
+
+A graph with labelled branches is fine as long as one input and one output
+stay open: `"split[a][b];[a]hflip[c];[b][c]hstack"`.
+`nelux.get_available_filters()` lists the one-in, one-out video filters and
+`nelux.describe_filter(name)` a filter's options and whether it is a hardware
+one.
+
+**While encoding.** The graph runs on the encoder's submit thread, in frame
+order, after `encode_frame` has returned. A failure inside it is raised by a
+later `encode_frame` and by `close()`, as a codec failure is. Every encoder
+owns its graph; encoders in different threads do not share anything.
+
+**Cost.** With `filters`, every frame is converted on the CPU and handed to
+the graph as a host frame. A CUDA tensor is downloaded first (the fused
+CUDA RGB→NVENC path is off), and an NVENC encoder uploads the filtered frame
+itself. `add_passthrough`, memory and stream destinations, `strict`,
+`muxer_options`, image sequences, single images and gray formats all work with
+it. `nelux.transcode` does not take `filters` (it sends decoded frames to the
+codec as they are); `encode_video` forwards it.
 
 **Frame rate is exact.** `fps` is tagged as a rational, never rounded to an
 integer: NTSC abbreviations snap to their true fraction (23.976 → 24000/1001,
@@ -1287,7 +1424,7 @@ nelux.set_log_level(LogLevel.off)    # Silence all output
 ```python
 import nelux
 
-nelux.__version__        # str:  Library version (e.g., "0.24.0")
+nelux.__version__        # str:  Library version (e.g., "0.25.0")
 nelux.__cuda_support__   # bool: True if CUDA/NVDEC support is compiled in
 nelux.__torch_abi__      # str:  oldest torch this wheel runs under (stable ABI), "2.14"
 nelux.__ffmpeg_version__ # str:  FFmpeg loaded at runtime, e.g. "9.0.2-tas"
@@ -1304,6 +1441,63 @@ diagnose_runtime_dlls()   # Windows: report runtime DLLs that failed to load
 
 reader.supported_codecs() # list[str]: decoders the linked libavcodec provides
 ```
+
+### Describing Encoders, Pixel Formats, Filters and Muxers
+
+What the bundled FFmpeg offers, read from its own tables. Nothing is opened, so
+these are cheap and `h264_nvenc` is described on a machine without a GPU; each
+returns `None` for a name the build does not have.
+
+```python
+import nelux
+
+enc = nelux.describe_encoder("libx264")
+enc["pixel_formats"]      # ["yuv420p", "yuvj420p", "yuv422p", ..., "gray10le"]
+enc["default_bit_rate"]   # 0: what bit_rate=0 encodes with (libx264: CRF)
+enc["is_hardware"]        # False
+enc["options"][0]
+# {"name": "preset", "help": "Set the encoding preset (cf. x264 --fullhelp)",
+#  "type": "string", "min": 0.0, "max": 0.0, "default": "medium",
+#  "constants": [], "private": True}
+
+nelux.describe_pixel_format("yuv422p10le")
+# {"name": "yuv422p10le", "bits": 10, "components": 3, "is_rgb": False,
+#  "is_gray": False, "has_alpha": False, "is_hwaccel": False, "chroma": "422",
+#  "full_range_default": False}
+
+nelux.describe_filter("scale")
+# {"name": "scale", "description": "...", "inputs": 1, "outputs": 1,
+#  "video_inputs": 1, "video_outputs": 1, "is_hardware": False,
+#  "options": ["w", "width", "h", "height", "flags", ...]}
+nelux.get_available_filters()   # ["addroi", ..., "scale", ...]: one video in, one out
+
+nelux.describe_muxer("out.mkv")  # by short name ("matroska"), else by file name
+# {"name": "matroska", "long_name": "Matroska", "extensions": ["mkv"],
+#  "options": ["reserve_index_space", "cues_to_front", ...]}
+```
+
+- `describe_encoder`: `options` holds every AVOption that applies to encoding
+  video, the encoder's own first (`"private": True`), then the generic
+  `AVCodecContext` ones (`b`, `g`, `bf`, `flags`, `colorspace`, ...). `type` is
+  one of `int`, `int64`, `uint`, `uint64`, `float`, `double`, `string`, `bool`,
+  `flags`, `rational`, `dict`, `binary`, `duration`, `image_size`, `video_rate`,
+  `pixel_fmt`, `sample_fmt`, `color`, `chlayout`, `other`. `default` is a string
+  (the constant's name where the value has one, as `"p4"` for NVENC's preset) or
+  `None`. `constants` are the named values the option accepts. `pixel_formats`
+  leaves out hardware surface formats (`cuda`, `vaapi`, ...) and is empty when
+  the codec lists none, which means any. These are exactly the keys
+  `VideoEncoder(options=..., strict=True)` accepts.
+- `describe_pixel_format`: `bits` is the deepest component; `chroma` is `"420"`,
+  `"422"`, `"444"`, `"411"`, `"410"`, `"440"`, or `""` for RGB, gray and
+  everything else; `full_range_default` is True for the `yuvj*` formats.
+- `describe_filter`: `inputs` / `outputs` count the pads the filter declares, and
+  are `-1` when it declares none and creates them from its arguments (`concat`'s
+  inputs, `split`'s outputs). `is_hardware` is True for a filter that needs a
+  hardware device or works on hardware surfaces (`hwupload`, `*_cuda`,
+  `*_vaapi`, `*_qsv`, `*_vulkan`, `*_opencl`, `*_npp`).
+- `describe_muxer`: `options` are the muxer's own options followed by the
+  generic format options that apply to writing: the keys `muxer_options`
+  accepts.
 
 ---
 

@@ -1516,6 +1516,11 @@ std::pair<int64_t, int64_t> VideoEncoder::transcodeFrom(const std::string& sourc
             if (workersStarted || directStillImageEncoded_)
                 throw std::runtime_error(
                     "transcode must run before the first encode_frame");
+            if (filter_)
+                throw std::invalid_argument(
+                    "transcode does not take filters=: it sends the decoded frames to "
+                    "the encoder as they are; decode with VideoReader and use "
+                    "encode_frame to filter");
             if (resizeEnabled_)
                 throw std::invalid_argument(
                     "transcode does not take resize=True: frames are converted to "

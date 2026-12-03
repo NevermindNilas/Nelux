@@ -129,6 +129,13 @@ returned tensor takes over without a copy. If the range cannot be reserved or
 the output outgrows it (64 GiB, or a quarter of the free address space), the
 bytes stay in chunks and the tensor is a copy. Outputs over 2 GiB work.
 
+`muxer_options`, `filters` and `strict` are forwarded like every other
+`VideoEncoder` keyword (`transcode` refuses `filters`: it sends decoded frames
+to the codec as they are). One muxer option does not fit a memory or stream destination:
+`{"movflags": "+faststart"}` has the MP4 muxer reopen the finished file by path
+to move its index, so it raises at construction there. For a streamable MP4
+without a path, use `{"movflags": "+frag_keyframe+empty_moov"}`.
+
 `VideoEncoder`, `encode_video`, `transcode`, and `encode_image` also accept a
 path or binary file-like destination, written from its current position (bytes
 already in the stream stay in front), with short writes handled; the stream is

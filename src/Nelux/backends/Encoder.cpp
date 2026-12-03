@@ -319,6 +319,49 @@ bool hasQualityTarget(const AVCodec* codec, const std::map<std::string, std::str
            (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
 }
 
+// The keys of `options` that avcodec_open2 would leave unused for this codec,
+// quoted and comma-separated; empty when it takes them all. It applies its
+// dictionary to the AVCodecContext and then to the codec's private data, each
+// without descending into children, so those two classes are searched the
+// same way.
+std::string unknownEncoderOptions(const AVCodec* codec,
+                                  const std::map<std::string, std::string>& options)
+{
+    const AVClass* generic = avcodec_get_class();
+    std::string unknown;
+    for (const auto& [key, value] : options)
+    {
+        (void)value;
+        const bool known =
+            av_opt_find(&generic, key.c_str(), nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ) ||
+            (codec->priv_class &&
+             av_opt_find(const_cast<const AVClass**>(&codec->priv_class), key.c_str(),
+                         nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ));
+        if (!known)
+            unknown += (unknown.empty() ? "'" : ", '") + key + "'";
+    }
+    return unknown;
+}
+
+std::string strictOptionMessage(const std::string& codec, const std::string& keys)
+{
+    return "options: " + keys +
+           (keys.find(',') == std::string::npos ? " is not an option"
+                                                : " are not options") +
+           " of the " + codec +
+           " encoder (nelux.describe_encoder lists them; strict=False ignores it)";
+}
+
+std::string strictPixelFormatMessage(const std::string& codec, AVPixelFormat asked,
+                                     const std::string& takes)
+{
+    const char* name = av_get_pix_fmt_name(asked);
+    return "The " + codec + " encoder does not take pixel_format '" +
+           std::string(name ? name : "?") + "'. It takes: " +
+           (takes.empty() ? std::string("(none nelux can produce)") : takes) +
+           " (strict=False falls back to one of them)";
+}
+
 // Still-image encoders that code each frame from that frame and the options
 // fixed at init alone: no frame counter, no rate control, no previous picture.
 // libavcodec runs them on one thread (they advertise no threading at all), so
@@ -1278,9 +1321,66 @@ void Encoder::initialize()
     }
 
     validateCodecContainerCompatibility();
+    applyMuxerOptions();
 
     initVideoStream();
     pkt.reset(av_packet_alloc());
+}
+
+// Sets properties.muxerOptions on the two objects avformat_write_header would
+// apply a dictionary to, in its order: the format context, then the muxer's
+// private data. Here rather than at the header, which mp4 and the rest write
+// on the first frame: a mistyped key or value is then an error from the
+// constructor, not from the first encode_frame on another thread's behalf.
+void Encoder::applyMuxerOptions()
+{
+    if (properties.muxerOptions.empty())
+        return;
+    const std::string muxer = formatCtx->oformat->name ? formatCtx->oformat->name : "?";
+    AVDictionary* opts = nullptr;
+    for (const auto& [key, value] : properties.muxerOptions)
+        av_dict_set(&opts, key.c_str(), value.c_str(), 0);
+    int ret = av_opt_set_dict(formatCtx.get(), &opts);
+    if (ret >= 0 && formatCtx->oformat->priv_class && formatCtx->priv_data)
+        ret = av_opt_set_dict2(formatCtx->priv_data, &opts, AV_OPT_SEARCH_CHILDREN);
+    std::string unused;
+    for (const AVDictionaryEntry* e = nullptr; (e = av_dict_iterate(opts, e));)
+        unused += (unused.empty() ? "'" : ", '") + std::string(e->key) + "'";
+    av_dict_free(&opts);
+    if (ret < 0)
+        throw std::runtime_error("Failed to set muxer_options on the " + muxer +
+                                 " muxer (" + errorToString(ret) +
+                                 "): one of its values is not valid for its option");
+    // mov/mp4 "faststart" rewrites the finished file by opening its path a
+    // second time, for reading. A memory or stream destination has no path,
+    // so the trailer failed at close() with "No such file or directory" after
+    // the whole encode -- as `ffmpeg -movflags +faststart` into a pipe does.
+    if ((memoryOutput_ || sink_) && formatCtx->priv_data && formatCtx->oformat->priv_class)
+    {
+        const AVOption* faststart =
+            av_opt_find(formatCtx->priv_data, "faststart", "movflags", 0, 0);
+        int64_t flags = 0;
+        if (faststart && av_opt_get_int(formatCtx->priv_data, "movflags", 0, &flags) >= 0 &&
+            (flags & faststart->default_val.i64))
+        {
+            av_dict_free(&opts);
+            throw std::runtime_error(
+                "muxer_options: movflags +faststart needs an output path (the muxer "
+                "reopens the finished file to move its index), which a memory or "
+                "stream destination does not have. Write to a path, or use "
+                "movflags=+frag_keyframe+empty_moov for a streamable MP4.");
+        }
+    }
+    if (unused.empty())
+        return;
+    if (properties.strict)
+        throw std::runtime_error("muxer_options: " + unused +
+                                 (unused.find(',') == std::string::npos
+                                      ? " is not an option"
+                                      : " are not options") +
+                                 " of the " + muxer +
+                                 " muxer (nelux.describe_muxer lists them)");
+    NELUX_WARN("muxer_options: {} not an option of the {} muxer; ignored", unused, muxer);
 }
 void Encoder::openOutputFile()
 {
@@ -1347,10 +1447,13 @@ void Encoder::ensureHeaderWritten()
         return;
     // A failed avformat_write_header has deinitialised the muxer; calling it
     // again (close() after the first frame's attempt) would crash.
-    if (headerFailed || avformat_write_header(formatCtx.get(), nullptr) < 0)
+    int ret = 0;
+    if (headerFailed || (ret = avformat_write_header(formatCtx.get(), nullptr)) < 0)
     {
         headerFailed = true;
-        throw std::runtime_error("Error occurred when writing header");
+        throw std::runtime_error(
+            "Error occurred when writing header" +
+            (ret < 0 ? " (" + errorToString(ret) + ")" : std::string()));
     }
     headerWritten = true;
 }
@@ -2437,6 +2540,11 @@ int Encoder::uploadThroughPinned(AVFrame* hw, const AVFrame* src)
     {
         rows[p] = (p == 1 || p == 2) ? AV_CEIL_RSHIFT(src->height, desc->log2_chroma_h)
                                      : src->height;
+        // One block per plane is copied below: a bottom-up frame (a negative
+        // linesize, as vflip gives) is not one. VideoEncoder hands filtered
+        // frames over as a plain copy for this reason.
+        if (src->linesize[p] <= 0)
+            return AVERROR(EINVAL);
         size += static_cast<size_t>(src->linesize[p]) * rows[p];
     }
 
@@ -2522,7 +2630,18 @@ void Encoder::initVideoStream()
     {
         throw std::runtime_error("Failed to find encoder: " + properties.codec);
     }
-    
+
+    // strict: a key avcodec_open2 would hand back unused is refused before
+    // anything is opened (no NVENC session, no output file). It applies the
+    // dictionary to the codec context and then to the codec's private data,
+    // so those two classes are the ones searched.
+    if (properties.strict)
+    {
+        const std::string unknown = unknownEncoderOptions(codec, properties.extraOptions);
+        if (!unknown.empty())
+            throw std::runtime_error(strictOptionMessage(properties.codec, unknown));
+    }
+
     videoCodecCtx.reset(avcodec_alloc_context3(codec));
     if (!videoCodecCtx)
     {
@@ -2547,6 +2666,17 @@ void Encoder::initVideoStream()
 
             if (nvencTakesSwFormat(hwDeviceCtx, codec, requestedFormat))
                 hwSwFormat = requestedFormat;
+            else if (properties.strict && properties.pixelFormatGiven)
+            {
+                std::string takes;
+                if (const AVPixelFormat* fmts = supportedPixelFormats(codec))
+                    for (const AVPixelFormat* f = fmts; *f != AV_PIX_FMT_NONE; ++f)
+                        if (nvencTakesSwFormat(hwDeviceCtx, codec, *f))
+                            takes += (takes.empty() ? "" : ", ") +
+                                     std::string(av_get_pix_fmt_name(*f));
+                throw std::runtime_error(
+                    strictPixelFormatMessage(properties.codec, requestedFormat, takes));
+            }
             else
             {
                 // NVENC has no monochrome mode. Grayscale formats
@@ -2608,9 +2738,17 @@ void Encoder::initVideoStream()
     // there, and what `ffmpeg -crf N` encodes with) instead of 4 Mb/s. Not
     // VP8: its crf is constrained quality, which needs the ceiling -- with
     // none, libvpx falls back to 256 kb/s.
-    const bool bitRateGiven = properties.bitRate >= 0;
+    //
+    // A bit rate of 0 forces none either, and no 4 Mb/s: the context keeps the
+    // rate the codec's defaults table gave it, as with the CLI and no -b:v
+    // (libx264 runs CRF 23, mpeg4 at 200 kb/s). It used to be written into the
+    // context as a rate of zero, which is the same thing only for the codecs
+    // whose own default is 0.
+    const bool bitRateGiven = properties.bitRate > 0;
     if (bitRateGiven)
         videoCodecCtx->bit_rate = properties.bitRate;
+    else if (properties.bitRate == 0)
+        ;
     else if (!hasQualityTarget(codec, properties.extraOptions) ||
              videoCodecCtx->codec_id == AV_CODEC_ID_VP8)
         videoCodecCtx->bit_rate = 4000000;
@@ -2719,6 +2857,16 @@ void Encoder::initVideoStream()
                     supported = true;
                     break;
                 }
+            }
+            if (!supported && properties.strict && properties.pixelFormatGiven)
+            {
+                std::string takes;
+                for (int i = 0; pixFmts[i] != AV_PIX_FMT_NONE; ++i)
+                    if (converterCanProduce(pixFmts[i]))
+                        takes += (takes.empty() ? "" : ", ") +
+                                 std::string(av_get_pix_fmt_name(pixFmts[i]));
+                throw std::runtime_error(
+                    strictPixelFormatMessage(properties.codec, properties.pixelFormat, takes));
             }
             if (!supported)
             {
@@ -2837,6 +2985,13 @@ void Encoder::initVideoStream()
                     if (av_dv_codec_profile2(properties.width, properties.height,
                                              pixFmts[i], videoCodecCtx->time_base))
                     {
+                        if (properties.strict && properties.pixelFormatGiven)
+                            throw std::runtime_error(
+                                "strict: DV has no " + std::to_string(properties.width) +
+                                "x" + std::to_string(properties.height) + " " +
+                                av_get_pix_fmt_name(properties.pixelFormat) +
+                                " format; at this size it takes " +
+                                av_get_pix_fmt_name(pixFmts[i]));
                         NELUX_WARN("DV has no {}x{} {} format; using {}.",
                                    properties.width, properties.height,
                                    av_get_pix_fmt_name(properties.pixelFormat),
@@ -3209,16 +3364,26 @@ void Encoder::initVideoStream()
     // avcodec_open2 hands back the options the codec does not have. A caller's
     // key among them (cq on libx264, qp on mpeg4) would otherwise be dropped
     // without a word.
+    std::string unusedOptions;
     if (ret >= 0)
     {
         for (const AVDictionaryEntry* e = nullptr; (e = av_dict_iterate(opts, e));)
         {
-            if (properties.extraOptions.count(e->key))
+            if (!properties.extraOptions.count(e->key))
+                continue;
+            if (properties.strict)
+                unusedOptions += (unusedOptions.empty() ? "'" : ", '") +
+                                 std::string(e->key) + "'";
+            else
                 NELUX_WARN("{}: option '{}' is not an option of this encoder; ignored",
                            properties.codec, e->key);
         }
     }
     av_dict_free(&opts);
+    // The check before the open already refused these; this holds should the
+    // two ever disagree about what the codec consumes.
+    if (!unusedOptions.empty())
+        throw std::runtime_error(strictOptionMessage(properties.codec, unusedOptions));
     
     if (ret < 0)
     {
@@ -3823,24 +3988,36 @@ void Encoder::writePacket()
     }
 }
 
+void Encoder::abandon()
+{
+    abandoned_ = true;
+    close();
+}
+
 void Encoder::close()
 {
     if (!formatCtx)
         return;
 
+    // An abandoned encoder that never wrote its header writes nothing at
+    // all: no header, no flushed packets, no trailer. Its destination (a
+    // caller's stream above all) is left exactly as it was handed in.
+    const bool discard = abandoned_ && !headerWritten;
+
     // Write the header even if no frame was ever encoded, so the trailer and
     // any copied streams still produce a valid container.
-    ensureHeaderWritten();
+    if (!discard)
+        ensureHeaderWritten();
 
     // Mux every frame still on the parallel contexts, then retire them. None
     // of these codecs holds a frame back, so only the first context, which is
     // videoCodecCtx, goes through the flush below.
-    if (!parallelWorkers.empty())
+    if (!discard && !parallelWorkers.empty())
         writeParallelPackets(0);
     stopFrameParallel();
 
     // Flush video
-    if (videoCodecCtx)
+    if (videoCodecCtx && !discard)
     {
         avcodec_send_frame(videoCodecCtx.get(), nullptr);
         while (true)
@@ -3877,7 +4054,7 @@ void Encoder::close()
     // Flush remaining copied audio/subtitle packets through endSec before the
     // trailer (video may have ended before the trimmed audio range did), then
     // drain any decoders/encoders used for transcoded streams.
-    if (hasPassthrough)
+    if (hasPassthrough && !discard)
     {
         pumpPassthrough(passEndSec >= 0.0 ? passEndSec - passOriginSec
                                           : std::numeric_limits<double>::max());
@@ -3885,9 +4062,10 @@ void Encoder::close()
     }
 
     // Trailer finalizes moov box in .mp4
-    const int trailerResult = av_write_trailer(formatCtx.get());
+    const int trailerResult = discard ? 0 : av_write_trailer(formatCtx.get());
     int memoryError = trailerResult; // includes a failed write to the sink
-    finishImageFiles();
+    if (!discard)
+        finishImageFiles();
 
     // Release per-stream transcode resources (swresample / FIFO are not owned
     // by the codec context, so free them explicitly; the codec contexts

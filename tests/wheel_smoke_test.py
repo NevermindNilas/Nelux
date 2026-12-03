@@ -132,6 +132,44 @@ def main() -> int:
 
         del vr, vr2, frame
 
+        # ---------- encoder: introspection, filter graph, muxer options ----------
+        # The only place the 0.25.0 encoder paths (libavfilter from the
+        # encoder, the AVOption walks) run on the built wheel before release.
+        described = nelux.describe_encoder("mpeg4")
+        _check(described is not None and described["options"], "describe_encoder lists options")
+        _check("yuv420p" in described["pixel_formats"], "describe_encoder lists pixel formats")
+        _check("hflip" in nelux.get_available_filters(), "get_available_filters lists hflip")
+        _check(nelux.describe_muxer("out.mp4")["name"] == "mp4", "describe_muxer resolves .mp4")
+        _check(nelux.describe_pixel_format("yuv420p10le")["bits"] == 10, "describe_pixel_format")
+
+        filtered = Path(tmp) / "filtered.mp4"
+        encoder = nelux.VideoEncoder(
+            str(filtered), codec="mpeg4", width=WIDTH, height=HEIGHT, fps=24.0,
+            pixel_format="yuv420p", filters="hflip,scale=iw/2:ih/2",
+            muxer_options={"movflags": "+faststart"}, strict=True,
+        )
+        _check(encoder.width == WIDTH // 2 and encoder.height == HEIGHT // 2,
+               f"filtered size {encoder.width}x{encoder.height}")
+        _check(encoder.pixel_format == "yuv420p", "encoder reports its pixel format")
+        ramp = torch.arange(WIDTH, dtype=torch.float32).div(WIDTH - 1).mul(255)
+        still = ramp.to(torch.uint8).view(1, WIDTH, 1).expand(HEIGHT, WIDTH, 3).contiguous()
+        for _ in range(4):
+            encoder.encode_frame(still)
+        encoder.close()
+        back = nelux.VideoReader(str(filtered)).read_frame()
+        _check(tuple(back.shape[:2]) == (HEIGHT // 2, WIDTH // 2),
+               f"filtered frame shape {tuple(back.shape)}")
+        _check(int(back[:, 0].float().mean()) > int(back[:, -1].float().mean()),
+               "hflip mirrored the ramp")
+        try:
+            nelux.VideoEncoder(str(Path(tmp) / "bad.mp4"), codec="mpeg4", width=WIDTH,
+                               height=HEIGHT, options={"no_such_option": "1"}, strict=True)
+        except RuntimeError:
+            pass
+        else:
+            _check(False, "strict refuses an unknown option")
+        del back
+
     print("[smoke] ALL CHECKS PASSED", flush=True)
     return 0
 

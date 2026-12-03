@@ -1,6 +1,7 @@
 ﻿#include "VideoEncoder.hpp"
 #include "VideoReader.hpp"
 #include "Transcode.hpp"
+#include "Introspection.hpp"
 #include <spdlog/spdlog.h>
 #include "StreamMuxer.hpp"
 #include "AudioDecoder.hpp"
@@ -317,7 +318,7 @@ PYBIND11_MODULE(_nelux, m)
         .def("metadata", &nelux::AudioDecoder::metadata, py::call_guard<py::gil_scoped_release>())
         .def("close", &nelux::AudioDecoder::close, py::call_guard<py::gil_scoped_release>());
     m.doc() = "nelux – lightspeed video decoding into tensors";
-    m.attr("__version__") = "0.24.0";
+    m.attr("__version__") = "0.25.0";
     m.attr("__torch_abi__") = NELUX_TORCH_ABI;
 
     // Identity of the FFmpeg actually loaded into this process, not the one we
@@ -739,8 +740,10 @@ Example:
                     py::object preset, std::optional<int> cq,
                     std::optional<std::string> pixel_format,
                     std::optional<std::map<std::string, std::string>> options,
-                    bool resize, const std::string& resize_filter, bool memory_output,
-                    py::object destination,
+                    bool resize, const std::string& resize_filter,
+                    std::optional<std::map<std::string, std::string>> muxer_options,
+                    std::optional<std::string> filters,
+                    bool strict, bool memory_output, py::object destination,
                     std::optional<std::pair<int, int>> frame_rate)
                  {
                      // Dispatch `preset` on Python type: int → existing 1..N
@@ -776,7 +779,10 @@ Example:
                          output_path, codec, width, height, bit_rate, fps,
                          presetInt, cq, pixel_format, presetStr,
                          std::move(extraOptions), resize, resize_filter, memory_output,
-                         std::move(destination), frame_rate);
+                         std::move(destination), frame_rate,
+                         muxer_options ? std::move(*muxer_options)
+                                       : std::map<std::string, std::string>{},
+                         strict, std::move(filters));
                  }),
              py::arg("output_path"), py::arg("codec") = py::none(),
              py::arg("width") = py::none(), py::arg("height") = py::none(),
@@ -786,6 +792,9 @@ Example:
              py::arg("options") = py::none(),
              py::arg("resize") = false,
              py::arg("resize_filter") = "bilinear",
+             py::arg("muxer_options") = py::none(),
+             py::arg("filters") = py::none(),
+             py::arg("strict") = false,
              py::arg("_memory_output") = false,
              py::arg("_destination") = py::none(),
              py::arg("_frame_rate") = py::none(),
@@ -808,6 +817,10 @@ Args:
         options (except on VP8, whose crf needs the rate as its ceiling), cq on
         libsvtav1, libaom-av1 or VP9, and dnxhd, which picks the DNxHR profile
         for the pixel format. Those run at the codec's own default rate.
+        0 forces no bit rate at all, like the ffmpeg CLI without ``-b:v``: the
+        codec keeps its own default rate control (libx264 and libx265 their
+        CRF, mpeg4 its 200 kb/s), and ``options`` can still name one ("b",
+        "crf", ...).
     fps (float, optional): Frames per second. Defaults to 30. Tagged as an
         exact rational, never rounded to an integer: NTSC abbreviations snap to
         their true fraction (23.976 -> 24000/1001, 29.97 -> 30000/1001, 47.952
@@ -833,7 +846,9 @@ Args:
         "yuv444p", "gray", "gray16le"). Grayscale formats ("gray", "gray16le",
         etc.) are supported natively only by software encoders such as
         "libx264"/"libx265"; with NVENC codecs the encoder falls back to NV12
-        and emits a warning.
+        and emits a warning. A name FFmpeg does not know raises ValueError. A
+        format the encoder cannot take falls back to one it can (read the
+        ``pixel_format`` property for the result) unless ``strict=True``.
     options (dict[str, str], optional): Extra AVOption key/value pairs forwarded
         to ``avcodec_open2`` as ``av_dict_set(...)`` entries. Applied AFTER the
         built-in options (preset, crf, ...), so entries here override any of
@@ -856,6 +871,42 @@ Args:
         ``resize_filter`` / ffmpeg's ``-sws_flags``: "fast_bilinear", "bilinear"
         (default), "bicubic", "experimental", "neighbor", "area", "bicublin",
         "gauss", "sinc", "lanczos", "spline".
+    muxer_options (dict[str, str], optional): AVOption key/value pairs for the
+        container, what the ffmpeg CLI takes as output options:
+        ``muxer_options={"movflags": "+faststart"}``. They are set when the
+        encoder is constructed, so a value the option cannot take raises
+        RuntimeError there. A key the muxer does not have is ignored with a
+        warning, or raises under ``strict=True``. ``nelux.describe_muxer``
+        lists a muxer's options.
+    filters (str, optional): An ffmpeg ``-vf`` filter graph run on every frame,
+        e.g. ``filters="hqdn3d,unsharp=5:5:0.8"``. It sits after the encoder's
+        own RGB conversion and before the codec, so the filters see frames in
+        the encoder's ``pixel_format`` (yuv420p by default), at ``width`` x
+        ``height``, one per ``encode_frame`` at ``fps``, tagged with the
+        encoder's matrix and range. The graph's output is what gets encoded:
+        ``scale``, ``crop`` and ``pad`` change the encoded size (the ``width``
+        and ``height`` properties report it, while ``encode_frame`` keeps
+        taking the constructor's size) and ``fps`` changes the frame rate and
+        frame count. Whatever the graph converts to in between, a format
+        filter at its end returns the encoder's pixel format, and the encoder
+        keeps its colour tags. Frames a filter holds back are encoded at
+        ``close()``. The graph must be a simple one, one video input and one
+        video output, of software filters (``nelux.get_available_filters()``,
+        ``nelux.describe_filter``): a string that does not parse, an unknown
+        or hardware filter, or several inputs or outputs raise ValueError from
+        the constructor, a graph libavfilter cannot configure RuntimeError.
+        A failure inside the graph while encoding raises from a later
+        ``encode_frame`` or from ``close()``. With filters, frames are
+        converted on the CPU and an NVENC encoder uploads the filtered frame,
+        so a CUDA tensor is downloaded first. Not with ``resize=True`` (scale
+        in the graph), and not for ``nelux.transcode``. Defaults to None.
+    strict (bool, optional): When True, nothing is settled quietly: an
+        ``options`` key the encoder does not have raises RuntimeError naming
+        the key and the encoder, a ``muxer_options`` key the muxer does not
+        have raises RuntimeError naming it, and a ``pixel_format`` the encoder
+        cannot take raises RuntimeError listing the ones it takes, all from
+        the constructor. Defaults to False: such keys are ignored with a
+        warning and the pixel format falls back.
 )doc")
         .def("encode_frame", &nelux::VideoEncoder::encodeFrame, py::arg("frame"),
              R"doc(Encode one video frame.
@@ -950,6 +1001,18 @@ VP8 and VP9 sources decode on NVDEC unless gpu_decode=False. Returns
         .def_property_readonly("is_hardware_encoder",
                                &nelux::VideoEncoder::isHardwareEncoder,
                                "True if using hardware-accelerated encoding (NVENC).")
+        .def_property_readonly("pixel_format", &nelux::VideoEncoder::pixelFormatName,
+                               "The pixel format the encoder opened with, e.g. "
+                               "\"yuv420p\". Differs from the one asked for when "
+                               "the encoder could not take that.")
+        .def_property_readonly("width", &nelux::VideoEncoder::encodedWidth,
+                               "Width of the encoded video in pixels: the "
+                               "constructor's width, or the width the filters "
+                               "graph delivers (scale, crop, pad).")
+        .def_property_readonly("height", &nelux::VideoEncoder::encodedHeight,
+                               "Height of the encoded video in pixels: the "
+                               "constructor's height, or the height the filters "
+                               "graph delivers (scale, crop, pad).")
         .def(
             "__enter__", [](nelux::VideoEncoder& e) -> nelux::VideoEncoder&
             { return e; }, py::return_value_policy::reference_internal)
@@ -1055,4 +1118,6 @@ selects the container. Incompatible codecs raise ValueError.
             return nvenc;
         },
         "Get a list of available NVENC hardware encoders.");
+
+    nelux::bindIntrospection(m);
 }

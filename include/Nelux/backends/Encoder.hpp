@@ -152,8 +152,15 @@ class Encoder
         // -1 = the caller named no bit rate: 4 Mb/s, unless `extraOptions`
         // carries a quality target (crf, qp, ...), which then runs at the
         // codec's own default rate exactly as `ffmpeg -crf N` does.
+        // 0 = force no bit rate: the codec keeps the rate its own defaults
+        // gave it (avcodec_alloc_context3), as the ffmpeg CLI does without
+        // -b:v -- libx264 then runs CRF 23, mpeg4 its 200 kb/s.
         int bitRate = -1;
         AVPixelFormat pixelFormat;
+        // The caller named pixelFormat, as opposed to it being the yuv420p
+        // default: `strict` holds the encoder to a format only when asked
+        // for one, so strict png or prores still opens with no format given.
+        bool pixelFormatGiven = false;
         // -1 = leave the codec's default (avcodec_alloc_context3 applies the
         // per-encoder defaults table, e.g. libx264 g=-1/bf=-1 -> 250/3).
         int gopSize = -1;
@@ -192,6 +199,17 @@ class Encoder
         // reach codec-specific knobs (tune, cpu-used, x264-params, ...)
         // without us having to enumerate every encoder.
         std::map<std::string, std::string> extraOptions;
+
+        // Muxer AVOptions (movflags, brand, ...): set on the format context
+        // and the muxer's private data when the output is opened, the two
+        // objects avformat_write_header applies its dictionary to. A bad value
+        // throws there; a key neither has throws under `strict`, else warns.
+        std::map<std::string, std::string> muxerOptions;
+
+        // Refuse what is otherwise settled quietly: an `extraOptions` key the
+        // encoder does not have, a `muxerOptions` key the muxer does not
+        // have, and a pixel format the encoder cannot take (no fallback).
+        bool strict = false;
 
         // Color metadata. UNSPECIFIED = auto (BT.709 for HD, BT.601 for SD).
         AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
@@ -288,6 +306,10 @@ class Encoder
     // loss this prevents.
     void stampPacketDuration();
     void close();
+    // Close an encoder that will not be used. Before the first frame nothing
+    // has reached the destination, and this keeps it that way (close() would
+    // write a header and a trailer); after one it is close().
+    void abandon();
     // A memory destination's finished container, after close().
     MemoryOutput takeOutput() { return std::move(memory_); }
 
@@ -446,6 +468,7 @@ class Encoder
     void freeCodecAndHardware();
     void openOutputFile();
     void validateCodecContainerCompatibility();
+    void applyMuxerOptions();
     std::string
     inferContainerFormat(const std::string& filename) const;
 
@@ -506,6 +529,7 @@ class Encoder
     // (ensureHeaderWritten) so addInputStreams can register copied streams
     // after construction but before the first frame.
     bool headerWritten = false;
+    bool abandoned_ = false;
     bool headerFailed = false;                // avformat_write_header failed once
     AVFormatContextPtr inputFormatCtx;        // source demuxer (audio/sub copy)
     std::map<int, PassStream> passMap;        // source stream idx -> handling
