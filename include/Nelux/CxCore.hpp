@@ -50,6 +50,33 @@ extern "C"
 namespace nelux
 {
 /**
+ * @brief The filesystem path a UTF-8 string names.
+ *
+ * Every path Nelux is handed (Python's str through pybind11, FFmpeg's own
+ * file protocol) is UTF-8. A std::filesystem::path built straight from a
+ * std::string reads it in the ANSI code page on Windows instead: a character
+ * outside that code page (Japanese in a Western locale, many in any locale)
+ * throws "No mapping for the Unicode character exists in the target
+ * multi-byte code page", and the rest can name a different file.
+ */
+inline std::filesystem::path pathFromUtf8(const std::string& utf8)
+{
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
+/**
+ * @brief A filesystem path as UTF-8, the inverse of pathFromUtf8.
+ *
+ * path::string() encodes in the ANSI code page on Windows, and throws for a
+ * character outside it.
+ */
+inline std::string utf8FromPath(const std::filesystem::path& path)
+{
+    const std::u8string utf8 = path.u8string();
+    return std::string(utf8.begin(), utf8.end());
+}
+
+/**
  * @brief Utility function to convert FFmpeg error codes to readable strings.
  *
  * @param errorCode The FFmpeg error code.
@@ -174,8 +201,8 @@ using AVFormatContextPtr = std::unique_ptr<AVFormatContext, AVFormatContextDelet
                                   (s.front() == '\'' && s.back() == '\'')))
                 s = s.substr(1, s.size() - 2);
             std::error_code ec;
-            auto abs = std::filesystem::absolute(s, ec);
-            return ec ? s : abs.string();
+            auto abs = std::filesystem::absolute(pathFromUtf8(s), ec);
+            return ec ? s : utf8FromPath(abs);
         }
         catch (...)
         {

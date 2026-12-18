@@ -2,7 +2,7 @@
 
 > **Purpose**: Enable AI assistants to understand and correctly use Nelux instantly.
 > **Library**: Nelux — High-performance Python video decoding/encoding with GPU acceleration
-> **Version**: 0.25.0
+> **Version**: 0.25.1
 > **License**: AGPL-3.0
 > **Source**: https://github.com/NevermindNilas/NeLux
 
@@ -633,7 +633,7 @@ set_log_level(LogLevel.debug)        # trace, debug, info, warn, error, critical
 
 ```python
 import nelux
-nelux.__version__                    # "0.25.0"
+nelux.__version__                    # "0.25.1"
 nelux.__cuda_support__               # True if compiled with CUDA
 nelux.__torch_abi__                  # oldest torch this wheel runs under (stable ABI): "2.14"
 nelux.__ffmpeg_version__             # FFmpeg loaded at runtime, e.g. "9.0.2-tas"
@@ -857,6 +857,7 @@ def process_video(input_path, output_path, model):
 
 ## Version History Highlights
 
+- **0.25.1** (2026-12-18): Windows paths outside the system code page (full-width, Japanese, ...) work in `VideoEncoder` output, its passthrough source and the frame index
 - **0.25.0** (2026-12-03): `describe_encoder` / `describe_pixel_format` / `describe_filter` / `get_available_filters` / `describe_muxer` (what the build offers, nothing opened); `VideoEncoder(muxer_options=..., filters=..., strict=...)` (`filters` = an ffmpeg `-vf` graph between the RGB conversion and the codec) and read-only `pixel_format` / `width` / `height`; an unknown `pixel_format` name raises `ValueError` (was yuv420p); `bit_rate=0` forces no bit rate like the ffmpeg CLI without `-b:v` (libx264: CRF 23).
 - **0.24.0** (2026-11-25): `decode_image(s)(region=(left, top, width, height))` — CUDA decodes only the region (nvJPEG ROI); large JPEGs (>512x512x3 decoded bytes and >=128 KiB bitstream) use nvJPEG's GPU Huffman decoder, 1.9-2.4x faster, same pixels; truncated JPEGs whose EXIF thumbnail holds an EOI now raise instead of decoding to gray on CUDA.
 - **0.23.0** (2026-11-04): built on the PyTorch stable ABI (targeting 2.14) — one wheel imports under every torch from 2.14 on (CPU or CUDA build); no torch build tag, no exact-minor check; `import nelux` imports torch itself; `__torch_abi__` is the floor, `"2.14"`; odd-width (854, 1366, ...) CPU RGB decodes no longer read uninitialized memory in the last `width % 8` pixels of each row.

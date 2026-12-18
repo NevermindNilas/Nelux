@@ -132,13 +132,7 @@ struct Output
 
 std::filesystem::path normalized(const std::string& path)
 {
-    return std::filesystem::absolute(std::filesystem::u8path(path)).lexically_normal();
-}
-
-std::string utf8Path(const std::filesystem::path& path)
-{
-    const auto bytes = path.u8string();
-    return std::string(bytes.begin(), bytes.end());
+    return std::filesystem::absolute(pathFromUtf8(path)).lexically_normal();
 }
 
 void rejectInputOutputAlias(const std::filesystem::path& input,
@@ -237,7 +231,7 @@ void mergeStreams(const std::string& videoSource, const std::string& audioSource
     rejectInputOutputAlias(normalized(audioSource), target);
     if (target.has_parent_path() && !std::filesystem::exists(target.parent_path()))
         throw std::invalid_argument("Output directory does not exist: " +
-                                    target.parent_path().string());
+                                    utf8FromPath(target.parent_path()));
 
     Input video;
     Input audio;
@@ -275,7 +269,7 @@ void mergeStreams(const std::string& videoSource, const std::string& audioSource
         if (!(format->flags & AVFMT_NOFILE))
         {
             temporaryCreated = true; // avio_open can create a file before failing
-            const auto temporaryUtf8 = utf8Path(temporary);
+            const auto temporaryUtf8 = utf8FromPath(temporary);
             check(avio_open(&output.ctx->pb, temporaryUtf8.c_str(), AVIO_FLAG_WRITE),
                   "Cannot open temporary output");
         }

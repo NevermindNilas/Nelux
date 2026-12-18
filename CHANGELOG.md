@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.1] - 2026-12-18
+
+### Fixed
+
+- **Paths outside the ANSI code page on Windows.** `VideoEncoder` raised
+  "No mapping for the Unicode character exists in the target multi-byte code
+  page" before it opened anything when its output path (directory or file
+  name) had a character the system code page lacks, such as full-width or
+  Japanese characters in a Western locale (TheAnimeScripter#457). Paths are
+  UTF-8 everywhere now: the encoder's output and passthrough source, the
+  directory it creates, `merge_streams`' error message, and the frame index's
+  source checks.
+
 ## [0.25.0] - 2026-12-03
 
 ### Added

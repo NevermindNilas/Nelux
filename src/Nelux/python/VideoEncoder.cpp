@@ -537,9 +537,7 @@ VideoEncoder::VideoEncoder(const std::string& filename,
             // Nelux paths are UTF-8; a narrow path is read in the ANSI code
             // page on Windows and would miss (or name another file).
             std::error_code ignored;
-            std::filesystem::remove(
-                std::filesystem::path(std::u8string(filename.begin(), filename.end())),
-                ignored);
+            std::filesystem::remove(pathFromUtf8(filename), ignored);
         }
     };
     openEncoder();

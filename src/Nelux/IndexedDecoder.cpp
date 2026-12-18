@@ -159,10 +159,10 @@ struct IndexedDecoder::Impl {
         mapping->timeBaseDen = timeBase.den;
         mapping->canSeek = canSeek;
         mapping->gpuCanSeek = gpuCanSeek;
-        if (std::filesystem::is_regular_file(config.path)) {
-            mapping->path = std::filesystem::weakly_canonical(config.path).string();
-            mapping->fileSize = std::filesystem::file_size(config.path);
-            mapping->modified = std::filesystem::last_write_time(config.path).time_since_epoch().count();
+        if (const auto source = pathFromUtf8(config.path); std::filesystem::is_regular_file(source)) {
+            mapping->path = utf8FromPath(std::filesystem::weakly_canonical(source));
+            mapping->fileSize = std::filesystem::file_size(source);
+            mapping->modified = std::filesystem::last_write_time(source).time_since_epoch().count();
         }
         indexed = true;
     }
@@ -358,10 +358,11 @@ std::array<int64_t, 5> IndexedDecoder::stats() const
 }
 void IndexedDecoder::setIndex(std::shared_ptr<Index> mapping)
 {
+    const auto source = pathFromUtf8(impl_->config.path);
     if (!mapping || mapping->path.empty() || mapping->streamIndex != impl_->config.streamIndex ||
-        mapping->path != std::filesystem::weakly_canonical(impl_->config.path).string() ||
-        mapping->fileSize != std::filesystem::file_size(impl_->config.path) ||
-        mapping->modified != std::filesystem::last_write_time(impl_->config.path).time_since_epoch().count())
+        mapping->path != utf8FromPath(std::filesystem::weakly_canonical(source)) ||
+        mapping->fileSize != std::filesystem::file_size(source) ||
+        mapping->modified != std::filesystem::last_write_time(source).time_since_epoch().count())
         throw std::invalid_argument("Frame index belongs to a different or modified source file");
     impl_->cpu.reset();
 #ifdef NELUX_ENABLE_CUDA

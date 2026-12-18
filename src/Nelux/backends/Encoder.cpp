@@ -1406,15 +1406,14 @@ void Encoder::openOutputFile()
     }
     // Ensure the parent directory exists, if needed
     filename = normalizePath(filename);
-    std::filesystem::path filePath(filename);
-    auto parent = filePath.parent_path();
+    const auto parent = pathFromUtf8(filename).parent_path();
     if (!parent.empty())
     {
         std::error_code ec;
         if (!std::filesystem::create_directories(parent, ec) && ec)
         {
             throw std::runtime_error("Failed to create output directory: " +
-                                     parent.string() + " (" + ec.message() + ")");
+                                     utf8FromPath(parent) + " (" + ec.message() + ")");
         }
     }
 

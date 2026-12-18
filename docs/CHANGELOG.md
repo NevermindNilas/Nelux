@@ -1,4 +1,12 @@
 
+### **Version 0.25.1 (2026-12-18)**
+
+- **Paths outside the system code page on Windows.** `VideoEncoder` raised
+  "No mapping for the Unicode character exists in the target multi-byte code
+  page" for an output folder or file name with such characters (full-width or
+  Japanese ones in a Western locale). The encoder's output and passthrough
+  source and the frame index now read every path as UTF-8.
+
 ### **Version 0.25.0 (2026-12-03)**
 
 - **Encoder introspection.** `nelux.describe_encoder(name)` returns a video
