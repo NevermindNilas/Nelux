@@ -1,11 +1,11 @@
-"""Paths outside the ANSI code page (TheAnimeScripter#457).
+"""Non-ASCII paths (TheAnimeScripter#457).
 
 On Windows a std::filesystem::path built from a narrow string is read in the
-ANSI code page, so a UTF-8 path with a character outside it (full-width or
-Japanese characters in a Western locale) made VideoEncoder raise "No mapping
-for the Unicode character exists in the target multi-byte code page" before
-it opened anything. Every path here has such characters in both the
-directory and the file name.
+ANSI code page. A UTF-8 path whose bytes are not valid there (many Japanese
+names in code page 932) made VideoEncoder raise "No mapping for the Unicode
+character exists in the target multi-byte code page" before it opened
+anything; in a code page that accepts every byte (1252) the path named a
+different folder or file.
 """
 
 import torch

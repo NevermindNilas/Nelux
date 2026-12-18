@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Paths outside the ANSI code page on Windows.** `VideoEncoder` raised
-  "No mapping for the Unicode character exists in the target multi-byte code
-  page" before it opened anything when its output path (directory or file
-  name) had a character the system code page lacks, such as full-width or
-  Japanese characters in a Western locale (TheAnimeScripter#457). Paths are
-  UTF-8 everywhere now: the encoder's output and passthrough source, the
-  directory it creates, `merge_streams`' error message, and the frame index's
+- **Non-ASCII paths on Windows.** Nelux paths are UTF-8, but `VideoEncoder`
+  read its output path in the system code page. Where the bytes are not valid
+  there, as with many Japanese names on a Japanese system, it raised "No
+  mapping for the Unicode character exists in the target multi-byte code
+  page" before it opened anything (TheAnimeScripter#457); elsewhere it could
+  create a folder with a garbled name. Paths are UTF-8 everywhere now: the
+  encoder's output and passthrough source, the directory it creates,
+  `merge_streams`' error message, and the frame index's
   source checks.
 
 ## [0.25.0] - 2026-12-03

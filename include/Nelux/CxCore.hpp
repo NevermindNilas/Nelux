@@ -54,10 +54,10 @@ namespace nelux
  *
  * Every path Nelux is handed (Python's str through pybind11, FFmpeg's own
  * file protocol) is UTF-8. A std::filesystem::path built straight from a
- * std::string reads it in the ANSI code page on Windows instead: a character
- * outside that code page (Japanese in a Western locale, many in any locale)
- * throws "No mapping for the Unicode character exists in the target
- * multi-byte code page", and the rest can name a different file.
+ * std::string reads it in the ANSI code page on Windows instead: UTF-8 bytes
+ * that are not valid there (many Japanese names in code page 932) throw "No
+ * mapping for the Unicode character exists in the target multi-byte code
+ * page", and the rest name a different file (1252 accepts every byte).
  */
 inline std::filesystem::path pathFromUtf8(const std::string& utf8)
 {

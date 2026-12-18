@@ -1,10 +1,11 @@
 
 ### **Version 0.25.1 (2026-12-18)**
 
-- **Paths outside the system code page on Windows.** `VideoEncoder` raised
-  "No mapping for the Unicode character exists in the target multi-byte code
-  page" for an output folder or file name with such characters (full-width or
-  Japanese ones in a Western locale). The encoder's output and passthrough
+- **Non-ASCII paths on Windows.** `VideoEncoder` read its UTF-8 output path
+  in the system code page. Where the bytes are not valid there, as with many
+  Japanese names on a Japanese system, it raised "No mapping for the Unicode
+  character exists in the target multi-byte code page"; elsewhere it could
+  create a folder with a garbled name. The encoder's output and passthrough
   source and the frame index now read every path as UTF-8.
 
 ### **Version 0.25.0 (2026-12-03)**
