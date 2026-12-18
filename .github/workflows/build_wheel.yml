@@ -254,9 +254,11 @@ jobs:
           Write-Host "=== Wheel repair complete ==="
 
       - name: List wheel contents
+        shell: bash
         run: |
           echo "=== Wheel contents (vcpkg DLLs via delvewheel, FFmpeg via CMake) ==="
-          unzip -l dist/*.whl | grep nelux/
+          # Not unzip: the windows-2022 image no longer has it on PATH.
+          python -m zipfile -l dist/*.whl | grep nelux/
 
       - name: Verify the wheel ships FFmpeg and its licences
         shell: bash
