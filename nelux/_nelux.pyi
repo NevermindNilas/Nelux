@@ -682,7 +682,7 @@ class VideoEncoder:
         start: float = 0.0,
         end: Optional[float] = None,
         allow_transcode: bool = True,
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         """
         Copy (or transcode) audio/subtitle streams from a source file into the
         output, with optional [start, end) trim in seconds. Must be called
@@ -692,6 +692,11 @@ class VideoEncoder:
 
         Only one passthrough source is supported per encoder; a second call
         raises RuntimeError.
+
+        Returns one dict per requested source stream, in source order:
+        ``index``, ``type`` ("audio"/"subtitle"), ``codec`` and ``mode``
+        ("copy", "transcode" or "skipped"). A skipped stream is not in the
+        output.
         """
         ...
 

@@ -123,6 +123,15 @@ class TimestampSplices
     std::vector<Track> tracks_;
 };
 
+// What addInputStreams did with one audio/subtitle stream of its source.
+struct PassthroughStreamInfo
+{
+    int index;         // stream index in the source
+    std::string type;  // "audio" or "subtitle"
+    std::string codec; // source codec name
+    std::string mode;  // "copy", "transcode" or "skipped"
+};
+
 // NVENC supported codecs
 namespace nvenc
 {
@@ -326,9 +335,13 @@ class Encoder
     // codec instead of being skipped (audio -> e.g. aac/opus; text subtitles ->
     // e.g. mov_text/webvtt). Bitmap subtitles and undecodable streams are still
     // skipped with a warning.
-    void addInputStreams(const std::string& source, bool wantAudio,
-                         bool wantSubtitles, double startSec, double endSec,
-                         bool allowTranscode);
+    //
+    // Returns one entry per audio/subtitle stream that was asked for, in source
+    // order, so a caller can tell a track that was left out from one that made
+    // it into the output.
+    std::vector<PassthroughStreamInfo> addInputStreams(
+        const std::string& source, bool wantAudio, bool wantSubtitles,
+        double startSec, double endSec, bool allowTranscode);
 
     // The source time of the first packet the passthrough will write, in its
     // stream's time base; false when it writes none (or there is no

@@ -1457,10 +1457,11 @@ void Encoder::ensureHeaderWritten()
     headerWritten = true;
 }
 
-void Encoder::addInputStreams(const std::string& source, bool wantAudio,
-                              bool wantSubtitles, double startSec, double endSec,
-                              bool allowTranscodeArg)
+std::vector<PassthroughStreamInfo> Encoder::addInputStreams(
+    const std::string& source, bool wantAudio, bool wantSubtitles,
+    double startSec, double endSec, bool allowTranscodeArg)
 {
+    std::vector<PassthroughStreamInfo> report;
     if (headerWritten)
         throw std::runtime_error(
             "addInputStreams must be called before the first encoded frame");
@@ -1471,7 +1472,7 @@ void Encoder::addInputStreams(const std::string& source, bool wantAudio,
         throw std::runtime_error(
             "add_passthrough may only be called once per encoder");
     if (!wantAudio && !wantSubtitles)
-        return;
+        return report;
 
     // These values are converted to AV_TIME_BASE ticks for seeking/rebasing.
     // NaN silently disables the packet gate and infinity (or a huge finite
@@ -1522,9 +1523,13 @@ void Encoder::addInputStreams(const std::string& source, bool wantAudio,
         else if (allowTranscode && type == AVMEDIA_TYPE_SUBTITLE)
             ok = setupSubtitleTranscode(in);
 
+        const char* cn = avcodec_get_name(in->codecpar->codec_id);
+        const char* tn = av_get_media_type_string(type);
+        report.push_back({static_cast<int>(i), tn ? tn : "?", cn ? cn : "?",
+                          !ok ? "skipped" : copyable ? "copy" : "transcode"});
+
         if (!ok)
         {
-            const char* cn = avcodec_get_name(in->codecpar->codec_id);
             NELUX_WARN("Cannot {} {} codec '{}' (source stream {}) into '{}'; "
                        "skipping.",
                        copyable ? "copy" : "transcode",
@@ -1538,7 +1543,7 @@ void Encoder::addInputStreams(const std::string& source, bool wantAudio,
         NELUX_WARN("No copyable/transcodable audio/subtitle streams in '{}'.",
                    source);
         inputFormatCtx.reset();
-        return;
+        return report;
     }
 
     passStartSec = startSec < 0.0 ? 0.0 : startSec;
@@ -1585,6 +1590,23 @@ void Encoder::addInputStreams(const std::string& source, bool wantAudio,
               (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO)))
             ic->streams[i]->discard = AVDISCARD_ALL;
     }
+    return report;
+}
+
+// A source can carry a channel count without a named layout (WMA in ASF, PCM
+// in WAV/AVI: "2 channels"). The aac encoder and the mp4 muxer refuse that, so
+// give it the default layout for its count, as the ffmpeg CLI does ("Guessed
+// Channel Layout"). A count with no default layout is left as it is.
+static void nameCountOnlyLayout(AVChannelLayout* layout)
+{
+    if (layout->order != AV_CHANNEL_ORDER_UNSPEC || layout->nb_channels <= 0)
+        return;
+    AVChannelLayout guessed{};
+    av_channel_layout_default(&guessed, layout->nb_channels);
+    if (guessed.order == AV_CHANNEL_ORDER_UNSPEC)
+        return;
+    av_channel_layout_uninit(layout);
+    *layout = guessed;
 }
 
 bool Encoder::setupCopyStream(AVStream* in)
@@ -1598,6 +1620,8 @@ bool Encoder::setupCopyStream(AVStream* in)
     // for the output container.
     out->codecpar->codec_tag = 0;
     out->time_base = in->time_base;
+    if (out->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+        nameCountOnlyLayout(&out->codecpar->ch_layout);
 
     PassStream ps;
     ps.srcIndex = in->index;
@@ -1617,6 +1641,10 @@ bool Encoder::setupAudioTranscode(AVStream* in)
         return false;
     dec->pkt_timebase = in->time_base;
     if (avcodec_open2(dec.get(), decC, nullptr) < 0)
+        return false;
+    // Nothing to set the resampler up with: skip before an output stream
+    // exists, so no empty track is left in the file.
+    if (dec->ch_layout.nb_channels <= 0 || dec->sample_rate <= 0)
         return false;
 
     // Pick the container's default audio encoder (mp4 -> aac, webm -> opus...).
@@ -1662,10 +1690,10 @@ bool Encoder::setupAudioTranscode(AVStream* in)
     }
     enc->sample_rate = rate;
 
-    if (dec->ch_layout.nb_channels > 0)
-        av_channel_layout_copy(&enc->ch_layout, &dec->ch_layout);
-    else
-        av_channel_layout_default(&enc->ch_layout, 2);
+    av_channel_layout_copy(&enc->ch_layout, &dec->ch_layout);
+    // aac refuses a count-only layout. The resampler reads its input side
+    // (the decoder's) as the same default on its own.
+    nameCountOnlyLayout(&enc->ch_layout);
 
     enc->bit_rate = 64000LL * enc->ch_layout.nb_channels;
     enc->time_base = AVRational{1, enc->sample_rate};

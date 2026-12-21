@@ -109,8 +109,11 @@ class VideoEncoder
     // means "to end of source". When `allowTranscode` is true, streams whose
     // codec cannot be copied into the output container are re-encoded to the
     // container default instead of being dropped.
-    void addPassthrough(const std::string& source, bool audio, bool subtitles,
-                        double start, double end, bool allowTranscode);
+    // Returns what happened to each requested source stream (copied,
+    // transcoded or skipped).
+    std::vector<nelux::PassthroughStreamInfo> addPassthrough(
+        const std::string& source, bool audio, bool subtitles, double start,
+        double end, bool allowTranscode);
 
     // Encode the video of `source` from its decoded frames, without the
     // YUV->RGB->YUV round trip a VideoReader -> encode_frame loop takes

@@ -159,3 +159,96 @@ def test_passthrough_rejects_invalid_trim_bounds(
             )
     finally:
         encoder.close()
+
+
+@pytest.mark.parametrize("container", ["mp4", "mov"])
+def test_transcode_names_a_count_only_channel_layout(tmp_path: Path, container: str) -> None:
+    # WMA in ASF carries "2 channels" with no named layout; aac refuses that,
+    # and the track used to be dropped with only a log line (TAS issue 459).
+    source = tmp_path / "source.wmv"
+    generated = subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+         "-ac", "2", "-c:a", "wmav2", "-b:a", "64k", str(source)],
+        capture_output=True, text=True, timeout=60,
+    )
+    if generated.returncode != 0 and "Unknown encoder" in generated.stderr:
+        pytest.skip("wmav2 unavailable in this FFmpeg build")
+    assert generated.returncode == 0, generated.stderr
+
+    output = tmp_path / f"output.{container}"
+    encoder = VideoEncoder(
+        str(output), codec="libx264", width=64, height=64, fps=10.0,
+        pixel_format="yuv420p", preset="ultrafast",
+    )
+    encoder.add_passthrough(str(source), audio=True, subtitles=False, allow_transcode=True)
+    frame = torch.zeros((64, 64, 3), dtype=torch.uint8)
+    for _ in range(10):
+        encoder.encode_frame(frame)
+    encoder.close()
+
+    probed = subprocess.run(
+        [FFPROBE, "-v", "error", "-select_streams", "a", "-show_entries",
+         "stream=codec_name,channels,channel_layout", "-of", "json", str(output)],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    streams = json.loads(probed.stdout)["streams"]
+    assert [(s["codec_name"], s["channels"], s["channel_layout"]) for s in streams] == [
+        ("aac", 2, "stereo")
+    ]
+    assert _audio_durations(output)[0] >= 0.99
+
+
+def test_add_passthrough_reports_each_stream(tmp_path: Path) -> None:
+    # A caller needs to know when a track did not make it into the output:
+    # the encode itself succeeds either way.
+    source = tmp_path / "source.mkv"
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+         "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=1",
+         "-map", "0:a", "-map", "1:a", "-c:a:0", "aac", "-c:a:1", "libvorbis",
+         str(source)],
+        capture_output=True, text=True, check=True, timeout=60,
+    )
+
+    def modes(allow_transcode: bool) -> list[tuple[int, str, str, str]]:
+        encoder = VideoEncoder(
+            str(tmp_path / f"out_{allow_transcode}.mov"), codec="libx264", width=64,
+            height=64, fps=10.0, pixel_format="yuv420p", preset="ultrafast",
+        )
+        report = encoder.add_passthrough(
+            str(source), audio=True, subtitles=True, allow_transcode=allow_transcode,
+        )
+        encoder.encode_frame(torch.zeros((64, 64, 3), dtype=torch.uint8))
+        encoder.close()
+        return [(s["index"], s["type"], s["codec"], s["mode"]) for s in report]
+
+    assert modes(True) == [(0, "audio", "aac", "copy"), (1, "audio", "vorbis", "transcode")]
+    assert modes(False) == [(0, "audio", "aac", "copy"), (1, "audio", "vorbis", "skipped")]
+
+
+def test_copy_names_a_count_only_channel_layout(tmp_path: Path) -> None:
+    # Stereo PCM in WAV has no named layout either. It is stream-copied into
+    # mp4, and the muxer used to write a sample entry no demuxer could read.
+    source = tmp_path / "source.wav"
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+         "-ac", "2", "-c:a", "pcm_s16le", str(source)],
+        capture_output=True, text=True, check=True, timeout=60,
+    )
+    output = tmp_path / "output.mp4"
+    encoder = VideoEncoder(
+        str(output), codec="libx264", width=64, height=64, fps=10.0,
+        pixel_format="yuv420p", preset="ultrafast",
+    )
+    report = encoder.add_passthrough(str(source), audio=True, subtitles=False)
+    frame = torch.zeros((64, 64, 3), dtype=torch.uint8)
+    for _ in range(10):
+        encoder.encode_frame(frame)
+    encoder.close()
+
+    assert [s["mode"] for s in report] == ["copy"]
+    assert _audio_codecs(output) == ["pcm_s16le"]
+    assert _audio_durations(output)[0] >= 0.99

@@ -1218,6 +1218,11 @@ encoder.add_passthrough(
 )
 ```
 
+Returns a list with one dict per requested audio/subtitle stream of the
+source: `index`, `type` (`"audio"`/`"subtitle"`), `codec` and `mode`
+(`"copy"`, `"transcode"` or `"skipped"`). A `"skipped"` stream is not in
+the output; the encode still succeeds, so check it when a missing track matters.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `source` | `str` | Required | File to copy audio/subtitle streams from |

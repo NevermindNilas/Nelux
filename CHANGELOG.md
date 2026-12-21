@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Audio with a channel count but no named layout was lost in MP4/MOV.**
+  WMA in ASF/WMV and PCM in WAV/AVI report "2 channels" with no layout.
+  `add_passthrough` handed that on unchanged: aac refused it and the track
+  was dropped (WMA), or the mp4 muxer wrote a file that cannot be read (PCM
+  stream copy). Such a stream now gets the default layout for its channel
+  count (2 -> stereo), as the ffmpeg CLI does.
+
+### Changed
+
+- **`add_passthrough` returns what it did with each stream.** It returned
+  `None`; it now returns a list with one dict per requested audio/subtitle
+  stream (`index`, `type`, `codec`, `mode` = `"copy"`, `"transcode"` or
+  `"skipped"`), so a caller can tell when a track is missing from the output.
+
 ## [0.25.1] - 2026-12-18
 
 ### Fixed

@@ -833,10 +833,11 @@ bool VideoEncoder::isHardwareEncoder() const
         [this] { return encoder && encoder->isHardwareEncoder(); });
 }
 
-void VideoEncoder::addPassthrough(const std::string& source, bool audio,
-                                  bool subtitles, double start, double end,
-                                  bool allowTranscode)
+std::vector<nelux::PassthroughStreamInfo> VideoEncoder::addPassthrough(
+    const std::string& source, bool audio, bool subtitles, double start,
+    double end, bool allowTranscode)
 {
+    std::vector<nelux::PassthroughStreamInfo> report;
     underEncoderLock(
         [&]
         {
@@ -849,9 +850,10 @@ void VideoEncoder::addPassthrough(const std::string& source, bool audio,
             if (workersStarted || directStillImageEncoded_)
                 throw std::runtime_error(
                     "add_passthrough must be called before the first encode_frame");
-            encoder->addInputStreams(source, audio, subtitles, start, end,
-                                     allowTranscode);
+            report = encoder->addInputStreams(source, audio, subtitles, start,
+                                              end, allowTranscode);
         });
+    return report;
 }
 
 void VideoEncoder::encodeFrame(nelux::Tensor frame)

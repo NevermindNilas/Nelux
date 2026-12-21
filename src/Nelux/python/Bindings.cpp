@@ -937,8 +937,19 @@ the tensor came from.)doc")
                bool subtitles, double start, std::optional<double> end,
                bool allow_transcode)
             {
-                e.addPassthrough(source, audio, subtitles, start,
-                                 end.value_or(-1.0), allow_transcode);
+                py::list streams;
+                for (const auto& s : e.addPassthrough(source, audio, subtitles,
+                                                      start, end.value_or(-1.0),
+                                                      allow_transcode))
+                {
+                    py::dict d;
+                    d["index"] = s.index;
+                    d["type"] = s.type;
+                    d["codec"] = s.codec;
+                    d["mode"] = s.mode;
+                    streams.append(d);
+                }
+                return streams;
             },
             py::arg("source"), py::arg("audio") = true,
             py::arg("subtitles") = true, py::arg("start") = 0.0,
@@ -978,6 +989,13 @@ Notes:
     Only one passthrough source is supported per encoder: calling
     add_passthrough a second time raises RuntimeError. Pass a single source
     that carries all the audio/subtitle streams you want copied.
+
+Returns:
+    list[dict]: One entry per requested audio/subtitle stream of the source,
+    in source order: ``index`` (its stream index in the source), ``type``
+    (``"audio"`` or ``"subtitle"``), ``codec`` (the source codec name) and
+    ``mode`` (``"copy"``, ``"transcode"`` or ``"skipped"``). A ``"skipped"``
+    stream is not in the output; check for it when a missing track matters.
 
 Example:
     >>> enc = nelux.VideoEncoder("out.mp4", codec="libx264", width=3840,
