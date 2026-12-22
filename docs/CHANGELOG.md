@@ -1,4 +1,14 @@
 
+### **Unreleased**
+
+- **`encode_workers`** codes several stretches of a VP9 (2.2x at 720p), libx265
+  (2.0x) or libx264 (1.2x) video side by side when asked for. It uses idle
+  cores: each frame costs 10 to 30% more CPU time, plus memory. mjpeg at a bit
+  rate gets 2.7 to 4.5x, for about 50% more CPU time per frame.
+  `encode_workers=1` keeps every codec on one context.
+- **A libx265 clip of one or two frames could lose its video**, most often in
+  MP4 and MOV.
+
 ### **Version 0.26.0 (2026-12-21)**
 
 - **Audio with a channel count but no named layout was lost in MP4/MOV.**

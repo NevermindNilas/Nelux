@@ -18,6 +18,7 @@
 
 // Forward declarations for audio-transcode types (full defs pulled into the
 // .cpp from libswresample/swresample.h and libavutil/audio_fifo.h).
+struct AVDictionary;
 struct SwrContext;
 struct AVAudioFifo;
 struct CUstream_st; // cudaStream_t
@@ -220,6 +221,11 @@ class Encoder
         // have, and a pixel format the encoder cannot take (no fallback).
         bool strict = false;
 
+        // Contexts coding at once. 0 = several for the still-image codecs
+        // (initFrameParallel). 1 = one. N >= 2 = also up to N for x264, x265
+        // and VP9 (initSegments), and N threads for mjpeg (initMjpegRate).
+        int encodeWorkers = 0;
+
         // Color metadata. UNSPECIFIED = auto (BT.709 for HD, BT.601 for SD).
         AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
         AVColorRange colorRange = AVCOL_RANGE_UNSPECIFIED;
@@ -374,12 +380,19 @@ class Encoder
     // they keep. Fixed once the codec opens, like isFrameThreaded().
     int framesHeld() const
     {
+        // Segments keep the frames they have yet to code. First, since
+        // startSegment re-points videoCodecCtx on the submit thread.
+        if (const int contexts = segmentContexts_)
+            return static_cast<int>(segmentQueueCap_) + contexts;
         if (parallelMaxInFlight)
             return static_cast<int>(parallelMaxInFlight);
         if (videoCodecCtx && (videoCodecCtx->active_thread_type & FF_THREAD_FRAME))
             return videoCodecCtx->thread_count + 2;
         return directInputHeld_;
     }
+
+    // A segment failed: later frames are refused and close() throws.
+    bool segmentsFailed() const { return segmentError_ < 0; } // submit thread
 
     // The layout an input frame needs for the codec to reference it instead
     // of copying it (initDirectInputLayout). linesize[0] == 0 leaves the
@@ -582,6 +595,87 @@ class Encoder
     size_t parallelMaxInFlight = 0;
     bool parallelStopping = false;
     bool parallelFirstAlone = false; // code frame 1 before starting the workers
+
+    // --- mjpeg at a bit rate -------------------------------------------------
+    // libavcodec's own rate control needs one thread: each q follows from the
+    // frame before. Here the codec runs at a fixed q-scale on its frame
+    // threads and each frame's q comes from its own detail and the packets of
+    // the frames at least kLag before it, so the bytes depend on neither
+    // timing nor cores, and a cut is seen in the frame it starts with.
+    struct MjpegRate
+    {
+        static constexpr size_t kLag = 17; // > thread_count: size known by then
+        struct Sent
+        {
+            int q;
+            double allowed; // bits at the rate, for the frame's time
+            double detail;
+        };
+        std::deque<Sent> sent;   // frames whose size is not counted yet
+        std::deque<double> bits; // their packets, as they come
+        double cost = -1;        // bits x q per unit of detail
+        double balance = 0;      // bits spent beyond the rate
+        int64_t lastPts = AV_NOPTS_VALUE;
+    };
+    std::unique_ptr<MjpegRate> mjpegRate_;
+    void initMjpegRate(const AVCodec* codec);
+    int nextMjpegQ(const AVFrame* frame);
+    double mjpegCost(const AVFrame* frame, double detail) const;
+
+    // --- Segment-parallel encode ---------------------------------------------
+    // Runs of segmentFrames_ frames, each on a fresh context from key frame to
+    // flush, several at once. The caller's thread queues frames and muxes in
+    // stream order; everything not listed under segmentMu_ is its alone.
+    struct Segment
+    {
+        int64_t firstFrame = 0, fed = 0, muxed = 0; // caller's thread
+        int64_t basePts = 0;      // the codec counts from 0; added back
+        AVCodecContextPtr ctx;    // the worker's once queued; null: it opens one
+        // under segmentMu_
+        std::condition_variable work;
+        std::deque<AVFrame*> frames;
+        std::vector<AVPacketPtr> packets;
+        bool ended = false, done = false;
+        int error = 0;
+    };
+    struct AVDictionaryDeleter { void operator()(AVDictionary* d) const; };
+    void initSegments(const AVCodec* codec, const AVDictionary* opts);
+    int openSegmentContext(AVCodecContextPtr& out) const;
+    bool encodeFrameSegmented(AVFrame* frame);
+    bool encodeFrameOnContext(AVFrame* frame, CUevent_st* uploaded = nullptr);
+    bool startSegment(AVCodecContextPtr ctx, int64_t pts);
+    void endSegment();
+    bool makeSegmentRoom(bool newSegment);
+    bool writeSegmentPackets();
+    void stampSegmentPacket(Segment& seg);
+    void segmentLoop();
+    void codeSegment(Segment& seg);
+    void finishSegments();
+    void stopSegments();
+    const AVCodec* segmentCodec_ = nullptr;
+    AVCodecContextPtr segmentTemplate_; // never opened; every context's settings
+    std::unique_ptr<AVDictionary, AVDictionaryDeleter> segmentOpts_;
+    std::vector<uint8_t> segmentHeaders_;
+    // 0 = off. Set as the codec opens; back to 0 only if no worker can start.
+    std::atomic<int> segmentContexts_{0};
+    int segmentThreads_ = 0;
+    bool segmentLastP_ = false;  // x264: no scene-cut IDR on a segment's last frame
+    int64_t segmentFrames_ = 0;  // INT64_MAX once one context codes the rest
+    size_t segmentQueueCap_ = 0; // raw frames waiting, all segments
+    std::deque<std::unique_ptr<Segment>> segments_; // front is being muxed
+    Segment* segmentFeeding_ = nullptr;
+    int64_t segmentCount_ = 0, segmentNextFrame_ = 0;
+    int64_t framesSent_ = 0; // to videoCodecCtx, without segments (stampPacketDuration)
+    std::deque<int64_t> segmentPts_;                // from frame segmentPtsBase_
+    int64_t segmentPtsBase_ = 0, segmentReorder_ = 0;
+    int64_t segmentLastDts_ = AV_NOPTS_VALUE;
+    int segmentError_ = 0;
+    std::vector<std::thread> segmentWorkers_;
+    std::mutex segmentMu_;
+    std::condition_variable segmentWork_, segmentProgress_;
+    std::deque<Segment*> segmentReady_;
+    size_t segmentQueued_ = 0;
+    bool segmentStopping_ = false;
 
     // Numbered image files (initImageFileWriters): the image2 muxer writes
     // each file into memory through imageIoOpen/imageIoClose, and these

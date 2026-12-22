@@ -430,7 +430,9 @@ I-frames return an empty list, as do decoders that don't export side data
 - **Frame-parallel encoding.** Still-image codecs that libavcodec runs on a
   single core (DPX, SGI, Targa, BMP, the PNM family, libwebp, …) encode several
   frames at once, with byte-identical output: on 24 threads, SGI runs 4.7×
-  faster than before.
+  faster than before. `encode_workers=4` codes several stretches of a libx264,
+  libx265 or VP9 video, or several mjpeg frames, at once, for more CPU and memory
+  ([details](docs/usage.md#parallel-encoding)).
 - **8, 10, 12 and 16-bit input** as `uint8`, `uint16` or float tensors, plus
   alpha and lossless gray paths.
 - **Audio and subtitle passthrough** with trimming, `merge_streams`, and
@@ -597,6 +599,7 @@ VideoEncoder(
     muxer_options: dict[str, str] | None = None,  # container AVOptions: {"movflags": "+faststart"}
     filters: str | None = None,        # ffmpeg -vf graph on every frame: "hqdn3d,scale=1280:720"
     strict: bool = False,              # raise on unknown option keys / unsupported pixel_format
+    encode_workers: int | None = None, # codec contexts coding at once; 2+: x264/x265/VP9/mjpeg too
     *,
     format: str = "mp4",               # container when there is no file name
 )

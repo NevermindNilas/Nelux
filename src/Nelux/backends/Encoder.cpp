@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,7 +12,9 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -360,6 +363,103 @@ std::string strictPixelFormatMessage(const std::string& codec, AVPixelFormat ask
            std::string(name ? name : "?") + "'. It takes: " +
            (takes.empty() ? std::string("(none nelux can produce)") : takes) +
            " (strict=False falls back to one of them)";
+}
+
+// Sends one frame (null flushes), collects what comes back. 0 or an AVERROR.
+int codeFrame(AVCodecContext* ctx, const AVFrame* frame, std::vector<nelux::AVPacketPtr>& packets)
+{
+    int ret = avcodec_send_frame(ctx, frame);
+    while (ret >= 0)
+    {
+        nelux::AVPacketPtr out(av_packet_alloc());
+        if (!out)
+            return AVERROR(ENOMEM);
+        ret = avcodec_receive_packet(ctx, out.get());
+        if (ret >= 0)
+            packets.push_back(std::move(out));
+    }
+    return ret == AVERROR(EAGAIN) || ret == AVERROR_EOF ? 0 : ret;
+}
+
+// A context's extradata less x265's SEI, which spells out its thread counts.
+std::vector<uint8_t> streamHeaders(const AVCodecContext* ctx)
+{
+    const uint8_t* p = ctx->extradata;
+    const int size = p ? ctx->extradata_size : 0;
+    if (ctx->codec_id != AV_CODEC_ID_HEVC)
+        return std::vector<uint8_t>(p, p + size);
+    const auto startCode = [&](int at) {
+        while (at + 3 <= size && !(p[at] == 0 && p[at + 1] == 0 && p[at + 2] == 1))
+            ++at;
+        return at + 3 <= size ? at : size;
+    };
+    std::vector<uint8_t> out;
+    for (int at = startCode(0); at < size;)
+    {
+        const int end = startCode(at + 3);
+        const int type = at + 3 < size ? (p[at + 3] >> 1) & 0x3f : 0;
+        if (type != 39 && type != 40) // prefix and suffix SEI
+            out.insert(out.end(), p + at, p + end);
+        at = end;
+    }
+    return out;
+}
+
+// What of a frame costs mjpeg bits: the luma steps between neighbouring pixels
+// on some of its rows. Flat frames come out near 0.
+double lumaDetail(const AVFrame* frame)
+{
+    const int step = frame->height > 720 ? 4 : 2;
+    uint64_t total = 0;
+    for (int y = 0; y + 1 < frame->height; y += step)
+    {
+        const uint8_t* row = frame->data[0] + int64_t(y) * frame->linesize[0];
+        const uint8_t* below = row + frame->linesize[0];
+        uint32_t sum = 0;
+        for (int x = 0; x + 1 < frame->width; ++x)
+            sum += std::abs(row[x] - row[x + 1]) + std::abs(row[x] - below[x]);
+        total += sum;
+    }
+    return static_cast<double>(total) * step;
+}
+
+struct SegmentPlan
+{
+    int contexts; // at most, whatever the caller asks for
+    int threads;  // each
+};
+
+// `threads` changes the output's bytes, so it is a constant; the count is not.
+bool segmentPlanFor(const AVCodec* codec, SegmentPlan& plan)
+{
+    const std::string name = codec->name;
+    if (name == "libvpx-vp9")
+        plan = {8, 4};
+    else if (name == "libx265" || name == "libx264" || name == "libx264rgb")
+        plan = {4, 8};
+    else
+        return false;
+    return true;
+}
+
+// Options that tie segments together (a rate buffer, two passes, absolute
+// frame numbers), ask for low delay or size the threads; and the libraries'
+// own option strings, which can do any of it.
+bool optionsNeedOneContext(const std::map<std::string, std::string>& options)
+{
+    for (const char* key :
+         {"threads", "thread_type", "flags", "maxrate", "minrate", "bufsize",
+          "rc_init_occupancy", "crf_max", "stats", "passlogfile", "nal-hrd",
+          "intra-refresh", "avcintra-class", "bluray-compat", "dolbyvision",
+          "rc-lookahead", "lag-in-frames", "ts-parameters", "rc_override",
+          "x264-params", "x264opts", "x265-params", "x265-stats"})
+        if (options.count(key))
+            return true;
+    const auto is = [&](const char* key, const char* word) {
+        const auto it = options.find(key);
+        return it != options.end() && it->second.find(word) != std::string::npos;
+    };
+    return is("tune", "zerolatency") || is("deadline", "realtime") || is("quality", "realtime");
 }
 
 // Still-image encoders that code each frame from that frame and the options
@@ -1282,6 +1382,7 @@ Encoder::~Encoder()
     // they use the codec contexts about to be freed.
     try
     {
+        stopSegments();
         stopFrameParallel();
     }
     catch (...)
@@ -3364,6 +3465,7 @@ void Encoder::initVideoStream()
     {
         av_dict_set(&opts, key.c_str(), value.c_str(), 0);
     }
+    initMjpegRate(codec);
 
     // libavcodec's frame-thread contexts inherit opaque and get_encode_buffer
     // (frame_thread_encoder.c); initFrameParallel copies them to its own.
@@ -3377,6 +3479,7 @@ void Encoder::initVideoStream()
     // Before this context opens: the parallel contexts copy its settings, and
     // opening would let the codec's init rewrite some of them.
     initFrameParallel(codec, opts);
+    initSegments(codec, opts);
     shareFrameThreads(codec, opts);
 
     int ret;
@@ -3417,6 +3520,12 @@ void Encoder::initVideoStream()
         throw std::runtime_error("Failed to open video codec: " + properties.codec +
                                  " (" + errorToString(ret) + ")" +
                                  openFailureHint(videoCodecCtx.get()));
+    }
+
+    if (segmentTemplate_)
+    {
+        segmentHeaders_ = streamHeaders(videoCodecCtx.get());
+        segmentTemplate_->time_base = videoCodecCtx->time_base;
     }
 
     // Settled here, before any thread starts: VideoEncoder's caller thread
@@ -3508,6 +3617,13 @@ bool Encoder::encodeFrame(const Frame& frame, CUevent_st* uploaded)
     }
     if (!parallelWorkers.empty())
         return encodeFrameParallel(avf);
+    if (segmentContexts_)
+        return encodeFrameSegmented(avf);
+    return encodeFrameOnContext(avf, uploaded);
+}
+
+bool Encoder::encodeFrameOnContext(AVFrame* avf, CUevent_st* uploaded)
+{
 
     AVFrame* frameToEncode = avf;
     AVFrame* hwFrame = nullptr;
@@ -3562,18 +3678,23 @@ bool Encoder::encodeFrame(const Frame& frame, CUevent_st* uploaded)
     // q-scale from each frame, not from the context: `ffmpeg -q:v` copies
     // global_quality into frame->quality. Without this, QSCALE encodes every
     // frame at qmin and the quality setting is silently ignored.
-    if ((videoCodecCtx->flags & AV_CODEC_FLAG_QSCALE) && frameToEncode->quality == 0)
+    if (mjpegRate_)
+        frameToEncode->quality = FF_QP2LAMBDA * nextMjpegQ(frameToEncode); // frames are reused
+    else if ((videoCodecCtx->flags & AV_CODEC_FLAG_QSCALE) && frameToEncode->quality == 0)
         frameToEncode->quality = videoCodecCtx->global_quality;
 
     // 2) Send the frame to the encoder
     if (int err = avcodec_send_frame(videoCodecCtx.get(), frameToEncode); err < 0)
     {
         hwFailed_ = true;
+        if (mjpegRate_)
+            mjpegRate_->sent.pop_back();
         if (hwFrame)
             av_frame_free(&hwFrame);
         // Handle error...
         return false;
     }
+    ++framesSent_;
 
     // 3) Drain packets from the encoder
     while (true)
@@ -3589,6 +3710,8 @@ bool Encoder::encodeFrame(const Frame& frame, CUevent_st* uploaded)
                 av_frame_free(&hwFrame);
             return false;
         }
+        if (mjpegRate_)
+            mjpegRate_->bits.push_back(8.0 * pkt->size);
         writePacket(); // single-stream av_write_frame, or interleaved with passthrough
     }
 
@@ -3630,7 +3753,7 @@ void Encoder::initFrameParallel(const AVCodec* codec, const AVDictionary* opts)
         if (cr && std::atoi(cr->value) != 0)
             return;
     }
-    if (writesOneStill())
+    if (writesOneStill() || properties.encodeWorkers == 1)
         return;
 
     // `threads` in options sets the context count, as it sets the thread
@@ -3961,6 +4084,501 @@ void Encoder::stopFrameParallel()
 }
 
 
+void Encoder::initMjpegRate(const AVCodec* codec)
+{
+    // Only on request: more frames a second, but also more CPU for each.
+    // Small frames stay on libavcodec's rate control: they code faster than a
+    // thread takes them (the limit the mpegvideo slice counts use above).
+    const int macroblocks =
+        ((properties.width + 15) / 16) * ((properties.height + 15) / 16);
+    if (codec->id != AV_CODEC_ID_MJPEG || codec->wrapper_name || macroblocks <= 300 ||
+        (videoCodecCtx->flags & AV_CODEC_FLAG_QSCALE) || properties.encodeWorkers < 2 ||
+        videoCodecCtx->bit_rate <= 0 || writesOneStill())
+        return;
+    // Any other option may steer libavcodec's rate control or its threads.
+    static const std::set<std::string> harmless = {
+        "b", "huffman", "strict", "aspect", "color_range", "colorspace",
+        "color_primaries", "color_trc", "chroma_sample_location"};
+    for (const auto& [key, value] : properties.extraOptions)
+        if (!harmless.count(key))
+            return;
+    videoCodecCtx->flags |= AV_CODEC_FLAG_QSCALE;
+    videoCodecCtx->thread_count =
+        std::min(properties.encodeWorkers, static_cast<int>(MjpegRate::kLag) - 1);
+    mjpegRate_ = std::make_unique<MjpegRate>();
+}
+
+int Encoder::nextMjpegQ(const AVFrame* frame)
+{
+    // bits = fixed + cost x detail / q. The fixed part is what a flat frame
+    // takes at any q: 0.1 bit a pixel, its DC and end-of-block codes.
+    MjpegRate& r = *mjpegRate_;
+    const double pixels = double(videoCodecCtx->width) * videoCodecCtx->height;
+    const double fixed = 0.1 * pixels;
+    const double detail = lumaDetail(frame) + 0.05 * pixels;
+    if (r.cost < 0)
+        r.cost = mjpegCost(frame, detail);
+    const double rate = static_cast<double>(videoCodecCtx->bit_rate);
+    if (r.sent.size() >= MjpegRate::kLag && !r.bits.empty())
+    {
+        const auto old = r.sent.front();
+        const double bits = r.bits.front();
+        r.sent.pop_front();
+        r.bits.pop_front();
+        // Overspending is paid back in full, short of a pathological clip;
+        // an easy stretch leaves up to four seconds' worth for later.
+        r.balance = std::clamp(r.balance + bits - old.allowed, -4 * rate, 30 * rate);
+        // A nearly flat frame says nothing about what detail costs.
+        if (old.detail > 0.5 * pixels)
+            r.cost += (std::max(bits - fixed, 0.0) * old.q / old.detail - r.cost) / 4;
+    }
+    // The gap to the frame before. The first has none: its duration, or 1/25
+    // s where the time base is finer than the frames (a variable rate).
+    const int64_t first = std::max<int64_t>(
+        frame->duration, llrint(1 / (25 * av_q2d(videoCodecCtx->time_base))));
+    const int64_t ticks =
+        std::max<int64_t>(r.lastPts == AV_NOPTS_VALUE ? first : frame->pts - r.lastPts, 1);
+    r.lastPts = frame->pts;
+    const double allowed = rate * av_q2d(videoCodecCtx->time_base) * ticks;
+    // What the frames still being coded will have spent, at the last cost.
+    double ahead = r.balance;
+    for (const auto& s : r.sent)
+        ahead += fixed + r.cost * s.detail / s.q - s.allowed;
+    const double share = std::clamp(rate > 0 ? 1 - ahead / rate : 0.25, 0.25, 3.0);
+    // 2..25: libavcodec's own range here, 31 x i_quant_factor (0.8) at most.
+    const int q = static_cast<int>(std::clamp(
+        r.cost * detail / std::max(allowed * share - fixed, 1.0) + 0.5, 2.0, 25.0));
+    r.sent.push_back({q, allowed, detail});
+    return q;
+}
+
+// Bits x q per unit of detail, from the first frame coded once aside at q 8.
+// libavcodec's fixed first guess instead takes some 40 frames to reach a rate
+// above 4 Mb/s.
+double Encoder::mjpegCost(const AVFrame* frame, double detail) const
+{
+    constexpr int q = 8;
+    constexpr double typical = 0.5; // film frames measured 0.42 to 0.71 at q 4 to 8
+    const double pixels = double(videoCodecCtx->width) * videoCodecCtx->height;
+    if (detail <= 0.5 * pixels) // a flat lead-in
+        return typical;
+    AVCodecContextPtr ctx(avcodec_alloc_context3(videoCodecCtx->codec));
+    AVFrame* copy = av_frame_alloc();
+    std::vector<AVPacketPtr> packets;
+    if (ctx && copy && av_frame_ref(copy, frame) >= 0 &&
+        av_opt_copy(ctx.get(), videoCodecCtx.get()) >= 0 &&
+        av_opt_copy(ctx->priv_data, videoCodecCtx->priv_data) >= 0)
+    {
+        ctx->framerate = videoCodecCtx->framerate;
+        ctx->thread_count = 1;
+        copy->quality = q * FF_QP2LAMBDA;
+        if (avcodec_open2(ctx.get(), videoCodecCtx->codec, nullptr) >= 0)
+            codeFrame(ctx.get(), copy, packets);
+    }
+    av_frame_free(&copy);
+    const double cost =
+        packets.empty() ? 0 : (8.0 * packets.front()->size - 0.1 * pixels) * q / detail;
+    return cost > 0 ? cost : typical;
+}
+
+void Encoder::AVDictionaryDeleter::operator()(AVDictionary* d) const { av_dict_free(&d); }
+
+void Encoder::initSegments(const AVCodec* codec, const AVDictionary* opts)
+{
+    // At a bit rate every segment starts its rate control afresh: the 10
+    // frames after a seam came out 1.4 (x264) to 3.9 dB (VP9) below one
+    // context's (720p film at 4 Mb/s, 900 frames). At a constant quality x264
+    // and x265 still grow 5-7%, from key frames they would not have placed
+    // and lookahead cut short. VP9 at a constant quality has neither cost,
+    // since a segment is its own key frame interval. But no codec gets
+    // cheaper this way: a frame takes 10 to 20% more CPU time, on more cores
+    // and with gigabytes of frames waiting, so all of it is for the caller to
+    // ask for.
+    SegmentPlan plan;
+    if (properties.encodeWorkers < 2 || videoCodecCtx->hw_frames_ctx ||
+        !segmentPlanFor(codec, plan) || optionsNeedOneContext(properties.extraOptions))
+        return;
+    const int64_t frameBytes = av_image_get_buffer_size(
+        videoCodecCtx->pix_fmt, videoCodecCtx->width, videoCodecCtx->height, 1);
+    if (frameBytes <= 0)
+        return;
+    AVCodecContextPtr settings(avcodec_alloc_context3(codec));
+    if (!settings || av_opt_copy(settings.get(), videoCodecCtx.get()) < 0)
+        return;
+    // libavcodec reads the two that matter here ("2M", "2*30"); a value it
+    // cannot read is for avcodec_open2 to report.
+    for (const char* key : {"b", "g"})
+        if (const AVDictionaryEntry* e = av_dict_get(opts, key, nullptr, 0))
+            if (av_opt_set(settings.get(), key, e->value, 0) < 0)
+                return;
+    const int64_t gop = settings->gop_size; // -1: the codec's own
+
+    // 128 is VP9's own key frame interval; half that where frames are large.
+    // Whole GOPs when their length is set: HLS and
+    // DASH cut there. Even, since x264 alternates idr_pic_id from 0 and
+    // all-intra neighbours must differ across the seam too.
+    const int64_t pixels = int64_t(videoCodecCtx->width) * videoCodecCtx->height;
+    int64_t frames = pixels > int64_t(2560) * 1440 ? 64 : 128;
+    if (gop > 1)
+        frames = (frames + gop - 1) / gop * gop;
+    if (frames & 1)
+        frames *= 2;
+    segmentLastP_ = codec->id == AV_CODEC_ID_H264 && gop != 1 && gop != 0;
+    // A segment drains while it fills, so N keep (N - 1) / 2 segments of raw
+    // frames waiting, plus half of one as slack. A context holds about 48
+    // frames of its own (lookahead and references, with their borders; VP9
+    // measured 75 MB at 640x480). In all 3 GiB.
+    const int64_t perContext =
+        frames * frameBytes / 2 +
+        48 * frameBytes * (videoCodecCtx->width + 320) / videoCodecCtx->width *
+            (videoCodecCtx->height + 320) / videoCodecCtx->height;
+    int64_t contexts = std::min(properties.encodeWorkers, plan.contexts);
+    contexts = std::min<int64_t>(contexts, int64_t(av_cpu_count()) * 4 / (3 * plan.threads));
+    contexts = std::min(contexts, (int64_t(3) << 30) / perContext);
+    if (contexts < 2)
+        return;
+
+    AVDictionary* copy = nullptr;
+    const bool copied = av_dict_copy(&copy, opts, 0) >= 0;
+    if (copied && codec->id == AV_CODEC_ID_HEVC) // thread_count is frame threads only
+        av_dict_set(&copy, "x265-params",
+                    ((av_dict_get(copy, "x265-params", nullptr, 0) ? ":pools=" : "pools=") +
+                     std::to_string(plan.threads)).c_str(),
+                    AV_DICT_APPEND);
+    else
+        segmentThreads_ = plan.threads;
+    segmentOpts_.reset(copy);
+    if (!copied)
+        return;
+    settings->framerate = videoCodecCtx->framerate; // the one that is no AVOption
+    segmentTemplate_ = std::move(settings);
+    segmentCodec_ = codec;
+    segmentFrames_ = frames;
+    segmentQueueCap_ = static_cast<size_t>(frames * contexts / 2);
+    segmentContexts_ = static_cast<int>(contexts);
+}
+
+// videoCodecCtx is the unopened template by now (startSegment).
+int Encoder::openSegmentContext(AVCodecContextPtr& out) const
+{
+    AVCodecContextPtr ctx(avcodec_alloc_context3(segmentCodec_));
+    AVDictionary* opts = nullptr;
+    int ret = ctx ? av_opt_copy(ctx.get(), videoCodecCtx.get()) : AVERROR(ENOMEM);
+    if (ret >= 0)
+        ret = av_dict_copy(&opts, segmentOpts_.get(), 0);
+    if (ret >= 0)
+    {
+        ctx->framerate = videoCodecCtx->framerate;
+        if (segmentThreads_ > 0)
+            ctx->thread_count = segmentThreads_;
+        ret = avcodec_open2(ctx.get(), segmentCodec_, &opts);
+    }
+    av_dict_free(&opts);
+    if (ret < 0)
+        return ret;
+    if (streamHeaders(ctx.get()) != segmentHeaders_) // the container has one set
+        return AVERROR(EINVAL);
+    out = std::move(ctx);
+    return 0;
+}
+
+bool Encoder::encodeFrameSegmented(AVFrame* frame)
+{
+    if (segmentError_ < 0)
+        return false;
+    AVCodecContextPtr ctx;
+    if (segmentFeeding_ && segmentFeeding_->fed >= segmentFrames_)
+    {
+        // Checked once, while the first segment is still open: without a
+        // second context the first codes the whole stream.
+        const int ret = segmentCount_ == 1 ? openSegmentContext(ctx) : 0;
+        if (ret < 0)
+        {
+            NELUX_WARN("{}: no second context for segments ({}); encoding on one",
+                       properties.codec, errorToString(ret));
+            segmentFrames_ = std::numeric_limits<int64_t>::max();
+        }
+        else
+            endSegment(); // before waiting for room: its worker can flush now
+    }
+    if (!makeSegmentRoom(!segmentFeeding_))
+        return false;
+    if (!segmentFeeding_ && !startSegment(std::move(ctx), frame->pts))
+        return encodeFrameOnContext(frame);
+    AVFrame* ref = av_frame_alloc(); // ours, as in encodeFrameParallel
+    if (!ref || av_frame_ref(ref, frame) < 0)
+    {
+        av_frame_free(&ref);
+        NELUX_ERROR("Failed to reference a frame for segment encode");
+        return false;
+    }
+    Segment& seg = *segmentFeeding_;
+    // Its context starts idr_pic_id at 0 like every other. An IDR right before
+    // the next segment's could carry the same one, which H.264 forbids.
+    if (segmentLastP_ && seg.fed == segmentFrames_ - 1 && ref->pict_type == AV_PICTURE_TYPE_NONE)
+        ref->pict_type = AV_PICTURE_TYPE_P;
+    ref->pts = frame->pts - seg.basePts;
+    if (segmentPts_.empty() || segmentFrames_ != std::numeric_limits<int64_t>::max())
+        segmentPts_.push_back(frame->pts);
+    ++seg.fed;
+    ++segmentNextFrame_;
+    {
+        std::lock_guard<std::mutex> lk(segmentMu_);
+        seg.frames.push_back(ref);
+        ++segmentQueued_;
+    }
+    seg.work.notify_one();
+    return true;
+}
+
+// False when no worker thread can be had at all: the stream's own context then
+// codes everything on this thread.
+bool Encoder::startSegment(AVCodecContextPtr ctx, int64_t pts)
+{
+    // The worker before the segment: close() waits for whatever is listed.
+    if (segmentWorkers_.size() < static_cast<size_t>(segmentContexts_.load()))
+    {
+        try
+        {
+            segmentWorkers_.emplace_back([this] { segmentLoop(); });
+        }
+        catch (const std::system_error& e)
+        {
+            if (segmentWorkers_.empty())
+            {
+                NELUX_WARN("{}: no thread for segments ({}); encoding on one context",
+                           properties.codec, e.what());
+                segmentContexts_ = 0;
+                return false;
+            }
+            // Fewer at once, then.
+        }
+    }
+    auto seg = std::make_unique<Segment>();
+    seg->firstFrame = segmentNextFrame_;
+    if (segmentCount_++ == 0)
+    {
+        // The stream's own context codes the first segment with the threads
+        // and times it always had: a clip that fits in one is unchanged. The
+        // template stays behind for time_base.
+        seg->ctx = std::move(videoCodecCtx);
+        videoCodecCtx = std::move(segmentTemplate_);
+    }
+    else
+    {
+        seg->ctx = std::move(ctx); // null from the third on
+        seg->basePts = pts;
+    }
+    segmentFeeding_ = seg.get();
+    segments_.push_back(std::move(seg));
+    {
+        std::lock_guard<std::mutex> lk(segmentMu_);
+        segmentReady_.push_back(segmentFeeding_);
+    }
+    segmentWork_.notify_one();
+    return true;
+}
+
+void Encoder::endSegment()
+{
+    if (Segment* seg = std::exchange(segmentFeeding_, nullptr))
+    {
+        {
+            std::lock_guard<std::mutex> lk(segmentMu_);
+            seg->ended = true;
+        }
+        seg->work.notify_one(); // only this thread frees it
+    }
+}
+
+bool Encoder::makeSegmentRoom(bool newSegment)
+{
+    for (;;)
+    {
+        if (!writeSegmentPackets())
+            return false;
+        std::unique_lock<std::mutex> lk(segmentMu_);
+        // One segment past the contexts bounds the packets behind a slow front.
+        const auto room = [&] {
+            return segmentQueued_ < segmentQueueCap_ &&
+                   (!newSegment || segments_.size() <= static_cast<size_t>(segmentContexts_.load()));
+        };
+        if (room())
+            return true;
+        const Segment& front = *segments_.front(); // no room, so there is one
+        segmentProgress_.wait(lk, [&] { return room() || front.done || !front.packets.empty(); });
+    }
+}
+
+bool Encoder::writeSegmentPackets()
+{
+    while (!segments_.empty())
+    {
+        Segment& seg = *segments_.front();
+        std::vector<AVPacketPtr> packets;
+        bool done = false;
+        int error = 0;
+        {
+            std::lock_guard<std::mutex> lk(segmentMu_);
+            packets.swap(seg.packets);
+            done = seg.done;
+            error = seg.error;
+        }
+        for (auto& out : packets)
+        {
+            if (segmentError_ < 0)
+                break; // the file ends at a failure instead of skipping it
+            av_packet_unref(pkt.get());
+            av_packet_move_ref(pkt.get(), out.get());
+            pkt->stream_index = videoStream->index;
+            stampSegmentPacket(seg);
+            writePacket();
+        }
+        if (error < 0 && segmentError_ == 0)
+        {
+            segmentError_ = error;
+            NELUX_ERROR("Encoding a segment failed: {}", errorToString(error));
+        }
+        if (!done)
+            break;
+        segments_.pop_front();
+    }
+    return segmentError_ == 0;
+}
+
+// As one context stamps them: packet n's dts is the pts of input frame
+// n - (reorder delay). A segment's own delay ramp would run into the segment
+// before it at a variable rate, and the muxer drops such a packet.
+void Encoder::stampSegmentPacket(Segment& seg)
+{
+    const int64_t n = seg.firstFrame + seg.muxed++;
+    if (pkt->pts != AV_NOPTS_VALUE)
+        pkt->pts += seg.basePts;
+    if (seg.firstFrame == 0)
+    {
+        if (pkt->dts != AV_NOPTS_VALUE && pkt->dts < segmentPts_.front())
+            ++segmentReorder_;
+    }
+    else
+    {
+        for (; segmentPtsBase_ < n - segmentReorder_ && segmentPts_.size() > 1; ++segmentPtsBase_)
+            segmentPts_.pop_front();
+        pkt->dts = segmentPts_.front();
+        // Only a codec that dropped or added a packet gets out of step.
+        if (segmentLastDts_ != AV_NOPTS_VALUE && pkt->dts <= segmentLastDts_)
+            pkt->dts = segmentLastDts_ + 1;
+    }
+    segmentLastDts_ = pkt->dts;
+}
+
+void Encoder::segmentLoop()
+{
+    for (;;)
+    {
+        Segment* seg = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(segmentMu_);
+            segmentWork_.wait(lk, [&] { return !segmentReady_.empty() || segmentStopping_; });
+            if (segmentStopping_)
+                return;
+            seg = segmentReady_.front();
+            segmentReady_.pop_front();
+        }
+        codeSegment(*seg);
+    }
+}
+
+void Encoder::codeSegment(Segment& seg)
+{
+    AVCodecContextPtr ctx = std::move(seg.ctx);
+    int error = ctx ? 0 : openSegmentContext(ctx);
+    // Short of memory or threads while the other contexts are open: they close
+    // as their segments end, so try for a while before giving the stream up.
+    for (int i = 0; error < 0 && error != AVERROR(EINVAL) && i < 40; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        {
+            std::lock_guard<std::mutex> lk(segmentMu_);
+            if (segmentStopping_)
+                break;
+        }
+        error = openSegmentContext(ctx);
+    }
+    for (bool more = true; more;)
+    {
+        AVFrame* frame = nullptr; // null once the segment ended: flush
+        {
+            std::unique_lock<std::mutex> lk(segmentMu_);
+            seg.work.wait(lk, [&] { return !seg.frames.empty() || seg.ended; });
+            if (!seg.frames.empty())
+            {
+                frame = seg.frames.front();
+                seg.frames.pop_front();
+            }
+            if (segmentStopping_ && error >= 0)
+                error = AVERROR_EXIT;
+        }
+        more = frame != nullptr;
+        std::vector<AVPacketPtr> packets;
+        if (error >= 0)
+            error = codeFrame(ctx.get(), frame, packets);
+        av_frame_free(&frame); // after a failure too: the caller waits for room
+        {
+            std::lock_guard<std::mutex> lk(segmentMu_);
+            if (more)
+                --segmentQueued_;
+            for (auto& p : packets)
+                seg.packets.push_back(std::move(p));
+        }
+        segmentProgress_.notify_one();
+    }
+    ctx.reset(); // before `done`: at most one live context per worker
+    {
+        std::lock_guard<std::mutex> lk(segmentMu_);
+        seg.error = error;
+        seg.done = true; // the caller may free seg from here on
+    }
+    segmentProgress_.notify_one();
+}
+
+void Encoder::finishSegments()
+{
+    endSegment();
+    for (;;)
+    {
+        writeSegmentPackets();
+        if (segments_.empty())
+            return;
+        std::unique_lock<std::mutex> lk(segmentMu_);
+        const Segment& front = *segments_.front();
+        segmentProgress_.wait(lk, [&] { return front.done || !front.packets.empty(); });
+    }
+}
+
+// Joins the workers. Frames still queued (a close() that threw) are dropped.
+void Encoder::stopSegments()
+{
+    {
+        std::lock_guard<std::mutex> lk(segmentMu_);
+        segmentStopping_ = true;
+        for (auto& seg : segments_)
+            seg->ended = true;
+    }
+    segmentWork_.notify_all();
+    for (auto& seg : segments_)
+        seg->work.notify_one();
+    for (auto& worker : segmentWorkers_)
+        worker.join();
+    segmentWorkers_.clear();
+    for (auto& seg : segments_)
+        for (AVFrame*& frame : seg->frames)
+            av_frame_free(&frame);
+    segments_.clear();
+    segmentReady_.clear();
+    segmentFeeding_ = nullptr;
+    segmentQueued_ = 0;
+}
+
 void Encoder::stampPacketDuration()
 {
     // Most encoders leave pkt->duration at 0 -- including libx264 in this
@@ -3979,6 +4597,14 @@ void Encoder::stampPacketDuration()
     // duration keep it.
     if (pkt && pkt->duration <= 0)
         pkt->duration = 1;
+    // x265 learns its reorder delay from frame 3 at the latest. On a shorter
+    // clip it subtracts whatever was in memory, and the muxer refuses the
+    // packet. Such a clip has nothing to reorder, and comes out only at the
+    // flush, when its length is known.
+    const AVCodec* codec = videoCodecCtx ? videoCodecCtx->codec : nullptr;
+    const int64_t sent = segmentCount_ > 0 ? segmentNextFrame_ : framesSent_;
+    if (pkt && sent <= 2 && codec && std::strcmp(codec->name, "libx265") == 0)
+        pkt->dts = pkt->pts;
 }
 
 void Encoder::writePacket()
@@ -4043,8 +4669,15 @@ void Encoder::close()
         writeParallelPackets(0);
     stopFrameParallel();
 
+    // Each segment flushed its own context; videoCodecCtx is then the
+    // template they were opened from.
+    const bool segmented = segmentCount_ > 0;
+    if (segmented && !discard)
+        finishSegments();
+    stopSegments();
+
     // Flush video
-    if (videoCodecCtx && !discard)
+    if (videoCodecCtx && !discard && !segmented)
     {
         avcodec_send_frame(videoCodecCtx.get(), nullptr);
         while (true)
@@ -4117,6 +4750,12 @@ void Encoder::close()
     freeCodecAndHardware();
     formatCtx.reset();
     packetPools_.reset(); // after every context and packet that used it
+    if (segmentError_ < 0)
+    {
+        memory_ = {};
+        throw std::runtime_error("Encoding failed: " + errorToString(segmentError_) +
+                                 "; the output ends before the failed frames");
+    }
     if (memoryOutput_ && memoryError < 0)
     {
         memory_ = {};

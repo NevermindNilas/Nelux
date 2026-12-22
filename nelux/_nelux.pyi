@@ -554,6 +554,7 @@ class VideoEncoder:
         muxer_options: Optional[Dict[str, str]] = None,
         filters: Optional[str] = None,
         strict: bool = False,
+        encode_workers: Optional[int] = None,
         _memory_output: bool = False,
         _destination: Optional[Any] = None,
         _frame_rate: Optional[Tuple[int, int]] = None,
@@ -604,6 +605,14 @@ class VideoEncoder:
         key the muxer does not have, and a ``pixel_format`` the encoder cannot
         take (the message lists the ones it takes). ``describe_encoder`` and
         ``describe_muxer`` list what is accepted.
+
+        encode_workers is how many codec contexts may code at once. None uses
+        several only for the still-image codecs, 1 always one. 2 or more also
+        splits libx264, libx265 and libvpx-vp9 into runs of 128 frames (64
+        above 1440p) coded side by side, given 12 logical CPUs (VP9: 6): more
+        key frames, up to 3 GiB of memory and, at a bit rate, a quality dip
+        after each split. mjpeg at a bit rate then codes on that many threads
+        with nelux's rate control.
 
         resize=True lets ``encode_frame`` accept input frames of any spatial
         size and scales them to ``width`` x ``height`` inside the libswscale

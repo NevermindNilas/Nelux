@@ -784,6 +784,7 @@ VideoEncoder(
     muxer_options: Optional[Dict[str, str]] = None,
     filters: Optional[str] = None,
     strict: bool = False,
+    encode_workers: Optional[int] = None,
 )
 ```
 
@@ -804,6 +805,7 @@ VideoEncoder(
 | `muxer_options` | `dict[str, str]` | `None` | AVOption pairs for the container: `muxer_options={"movflags": "+faststart"}`. Set at construction, so a value the option cannot take raises there |
 | `filters` | `str` | `None` | An ffmpeg `-vf` filter graph run on every frame between the RGB conversion and the codec: `filters="hqdn3d,unsharp=5:5:0.8"` (see [Filters](#filters)) |
 | `strict` | `bool` | `False` | Raise instead of ignoring an unknown `options` / `muxer_options` key or falling back from a `pixel_format` the encoder cannot take (see below) |
+| `encode_workers` | `int` | `None` | Codec contexts coding at once. `None` = several only for still-image codecs, `1` = one, `2`+ also for libx264, libx265, libvpx-vp9 and mjpeg (see [Parallel encoding](#parallel-encoding)) |
 
 **`bit_rate=0` forces no bit rate.** Like the ffmpeg CLI without `-b:v`, the
 codec keeps its own default rate control: libx264 and libx265 run their default
@@ -1041,6 +1043,60 @@ context on device 0, about 224 MiB of VRAM that stays until the process exits
 (`NELUX_NVENC_CONTEXT_CACHE=0` does not free it); with CUDA torch in use it is
 torch's own context and costs nothing extra.
 
+### Parallel encoding
+
+`encode_workers` is how many codec contexts may code at once.
+
+- **`None` (default)** uses several only for the still-image codecs, which code
+  each frame alone: the bytes are the same.
+- **`1`** always codes on one context.
+- **`2` or more** also codes **libx264, libx265 and libvpx-vp9** in runs of
+  128 frames (64 above 2560x1440, whole GOPs with `options={"g": ...}`), side
+  by side: at most 4 at once for x264 and x265 and 8 for VP9, fewer with large
+  frames or few cores (one per 6 logical CPUs for x264 and x265, one per 3 for
+  VP9). Under 12 logical CPUs, or 6 for VP9, that leaves one: nothing is split.
+- **`2` or more** also codes **mjpeg at a bit rate** on that many threads (at
+  most 16), for frames above 320x240. libavcodec's mjpeg rate control runs on one
+  thread, so nelux picks each frame's quantizer itself. The bit rate
+  holds on most clips, but one that alternates long easy and detailed stretches
+  can come out some 20% under it, and the bytes are not those of the `ffmpeg` CLI. libavcodec overspends for
+  the first 40 frames or so and this does not, so short clips come out smaller,
+  at a lower quality: -37% at 24 frames, -13% at 96, the same size at 900.
+
+```python
+with VideoEncoder("out.mp4", codec="libx265", width=1920, height=1080, fps=24,
+                  cq=22, encode_workers=4) as enc:
+    ...
+```
+
+This uses idle cores; it does not make the codec cheaper. A frame takes 10 to
+30% more CPU time (mjpeg about 50%), so it helps one encode on a free machine
+and not several encodes that already share the cores.
+
+What splitting costs in the file, on 900 frames of 720p film:
+
+| Codec | Rate control | Size | PSNR-Y | First 10 frames of a run |
+|-------|--------------|------|--------|--------------------------|
+| libvpx-vp9 | `cq=30` | same | same | same |
+| libx265 | `cq=24` | +7% | -0.07 dB | same |
+| libx264 | `cq=22` | +5% | -0.15 dB | -0.3 dB |
+| libx265 | 4 Mb/s | +6% | -0.18 dB | -1.8 dB |
+| libx264 | 4 Mb/s | -3% | -0.55 dB | -1.4 dB |
+| libvpx-vp9 | 4 Mb/s | -9% | -0.38 dB | -3.9 dB |
+
+At a bit rate every run starts its rate control afresh, hence the dips: prefer
+`cq` with `encode_workers`. It also takes up to 3 GiB for waiting frames and
+the extra contexts, and `close()` has more
+queued frames to finish, also after an exception.
+
+Clips of one run or less come out unchanged (x264: unless a scene cut falls on
+frame 128 exactly), and the output does not depend on the number of workers, as
+long as there are at least two. These options keep one context: `threads`, `flags`,
+`maxrate`, `minrate`, `bufsize`, `rc-lookahead`, `lag-in-frames`,
+`intra-refresh`, `x264-params`, `x265-params`, `tune=zerolatency`,
+`deadline=realtime` and others that size the threads, tie frames together or
+ask for low delay. NVENC and the remaining codecs ignore `encode_workers`.
+
 ### Encoder Tuning Knobs (opt-in; defaults unchanged)
 
 Defaults are kept: libx264/libx265 `medium`, NVENC `p4` (balanced), PNG stills
@@ -1270,7 +1326,7 @@ back; `transcode` decodes the source (on NVDEC for NVENC, see below) and hands
 each frame to the codec as it came out of the decoder, or through one
 libswscale pass when the encoder needs another pixel format, range or
 colorspace (yuv420p -> ProRes' yuv422p10le, for example). The output is the stream `ffmpeg -i source -c:v <codec> <same options>`
-writes: identical packets for libx264 (at a fixed `threads`), utvideo, ffv1,
+writes (without `encode_workers`): identical packets for libx264 (at a fixed `threads`), utvideo, ffv1,
 prores_ks and rawvideo in the tests.
 
 ```python

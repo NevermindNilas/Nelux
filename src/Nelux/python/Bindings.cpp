@@ -743,7 +743,8 @@ Example:
                     bool resize, const std::string& resize_filter,
                     std::optional<std::map<std::string, std::string>> muxer_options,
                     std::optional<std::string> filters,
-                    bool strict, bool memory_output, py::object destination,
+                    bool strict, std::optional<int> encode_workers,
+                    bool memory_output, py::object destination,
                     std::optional<std::pair<int, int>> frame_rate)
                  {
                      // Dispatch `preset` on Python type: int → existing 1..N
@@ -782,7 +783,7 @@ Example:
                          std::move(destination), frame_rate,
                          muxer_options ? std::move(*muxer_options)
                                        : std::map<std::string, std::string>{},
-                         strict, std::move(filters));
+                         strict, std::move(filters), encode_workers);
                  }),
              py::arg("output_path"), py::arg("codec") = py::none(),
              py::arg("width") = py::none(), py::arg("height") = py::none(),
@@ -795,6 +796,7 @@ Example:
              py::arg("muxer_options") = py::none(),
              py::arg("filters") = py::none(),
              py::arg("strict") = false,
+             py::arg("encode_workers") = py::none(),
              py::arg("_memory_output") = false,
              py::arg("_destination") = py::none(),
              py::arg("_frame_rate") = py::none(),
@@ -907,6 +909,19 @@ Args:
         cannot take raises RuntimeError listing the ones it takes, all from
         the constructor. Defaults to False: such keys are ignored with a
         warning and the pixel format falls back.
+    encode_workers (int, optional): How many codec contexts may code at once.
+        None uses several only for the still-image codecs, which code every
+        frame alone. 1 always uses one. 2 or
+        more also codes libx264, libx265 and libvpx-vp9 in runs of 128 frames
+        (64 above 2560x1440), up to this many side by side (at most 4, 4 and
+        8; no split under 12, 12 and 6 logical CPUs). Each run starts with a key frame, it
+        takes up to 3 GiB of memory, and at a bit rate (not ``cq``)
+        quality dips for a few frames after each start. Options that size the
+        threads or tie frames together (``threads``, ``maxrate``,
+        ``x264-params``, ...) keep one context. mjpeg at a bit rate codes on
+        this many threads (at most 16) with nelux's own rate control: other
+        bytes, more CPU time per frame. Below 1 raises ValueError.
+        Defaults to None.
 )doc")
         .def("encode_frame", &nelux::VideoEncoder::encodeFrame, py::arg("frame"),
              R"doc(Encode one video frame.

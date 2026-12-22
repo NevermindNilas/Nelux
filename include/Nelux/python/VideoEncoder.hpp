@@ -83,7 +83,10 @@ class VideoEncoder
                  bool strict = false,
                  // An `ffmpeg -vf` graph run on every frame after the RGB
                  // conversion and before the codec (see runFilters).
-                 std::optional<std::string> filters = std::nullopt);
+                 std::optional<std::string> filters = std::nullopt,
+                 // Contexts coding at once: None = decided per codec, 1 = one
+                 // (Encoder::initSegments, initMjpegRate, initFrameParallel).
+                 std::optional<int> encodeWorkers = std::nullopt);
 
     ~VideoEncoder();
 

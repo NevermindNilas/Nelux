@@ -410,8 +410,11 @@ VideoEncoder::VideoEncoder(const std::string& filename,
                            pybind11::object destination,
                            std::optional<std::pair<int, int>> exactFrameRate,
                            std::map<std::string, std::string> muxerOptions, bool strict,
-                           std::optional<std::string> filters)
+                           std::optional<std::string> filters,
+                           std::optional<int> encodeWorkers)
 {
+    if (encodeWorkers && *encodeWorkers < 1)
+        throw std::invalid_argument("encode_workers must be at least 1 (None = automatic)");
     // An empty string is "no filters", as None is.
     const bool filtered = filters && !filters->empty();
     if (filtered && resize)
@@ -449,6 +452,7 @@ VideoEncoder::VideoEncoder(const std::string& filename,
         properties.frameRate = AVRational{exactFrameRate->first, exactFrameRate->second};
     properties.muxerOptions = std::move(muxerOptions);
     properties.strict = strict;
+    properties.encodeWorkers = encodeWorkers.value_or(0);
 #ifdef NELUX_ENABLE_CUDA
     // RGB frames reach NVENC through the GPU convert in device 0's primary
     // context (encodeCpuFrameOnGpu), so NVENC opens in that context rather
@@ -2261,7 +2265,8 @@ void VideoEncoder::submitYuvFrame(nelux::Frame* yuv)
         return;
     }
 #endif
-    encoder->encodeFrame(*yuv);
+    if (!encoder->encodeFrame(*yuv) && encoder->segmentsFailed())
+        throw std::runtime_error("Failed to encode a frame");
 }
 
 void VideoEncoder::encodeSubmitLoop()

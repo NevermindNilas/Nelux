@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`encode_workers`: several codec contexts coding at once.** With 2 or more,
+  `VideoEncoder` (also through `encode_video` and `transcode`) codes libx264,
+  libx265 and libvpx-vp9 in runs of 128 frames, each on a context of its own,
+  side by side. On 24 threads at 720p: libvpx-vp9 2.2x (55 -> 121 fps,
+  `cq=30`), libx265 2.0x (137 -> 269 fps, `cq=24`), libx264 1.2x (453 -> 554
+  fps, `cq=22`), which already keeps half the cores busy alone. This spends
+  idle cores, it does not make a frame cheaper: CPU time per frame goes up by
+  10 to 30%. It takes 12 logical CPUs for x264 and x265 and 6 for VP9; below
+  that one context does the work. It also costs key frames (at `cq`: +7% size for x265, +5% for x264, none for VP9),
+  up to 3 GiB of memory and, at a bit rate, a quality dip at the start of each
+  run (1.4 to 3.9 dB over 10 frames), since rate control starts afresh. `1`
+  always uses one context. See "Parallel encoding" in `docs/usage.md`.
+- **`encode_workers` also puts mjpeg at a bit rate on several cores.**
+  libavcodec's mjpeg rate control only works on one thread, so with 2 or more
+  nelux picks each frame's quantizer from its own detail and the sizes of
+  earlier frames, and codes on that many frame threads (at most 16): 2.7x
+  (4 Mb/s) and 4.5x (30 Mb/s) at 720p with 16, for 64% and 48% more CPU time
+  per frame. The bytes differ. On long clips size and PSNR are the same (900
+  frames of film); short ones come out smaller, because libavcodec overspends
+  for the first 40 frames or so and this does not (-37% at 24 frames, -13% at
+  96). Not used for frames of 300 macroblocks or fewer, or with `threads`,
+  `qmin`, `maxrate` or similar options.
+
+### Fixed
+
+- **A libx265 clip of one or two frames could lose its video**, most often in
+  MP4 and MOV, with only a log line to tell. x265 leaves its reorder delay
+  unset on a clip that short, and the muxer refused the garbage dts that
+  followed. Such packets now get dts = pts.
+
 ## [0.26.0] - 2026-12-21
 
 ### Fixed
