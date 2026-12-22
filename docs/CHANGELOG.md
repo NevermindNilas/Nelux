@@ -1,6 +1,11 @@
 
-### **Unreleased**
+### **Version 0.27.0 (2026-12-22)**
 
+- **Encoding takes less CPU time per frame, for the same output**, with the new
+  bundled FFmpeg (TAS-FFMPEG v9.0.2-1, still FFmpeg 9.0.2). libx265: 17% less at
+  `veryfast` and 22% at `medium`. libx264: 4 to 7% at `medium`, next to nothing
+  at `veryfast`. prores_ks is 4.6 to 5.4x faster; prores_aw, magicyuv, 10-bit
+  DNxHR and utvideo about 2x. Measured on x86-64 with AVX2.
 - **`encode_workers`** codes several stretches of a VP9 (2.2x at 720p), libx265
   (2.0x) or libx264 (1.2x) video side by side when asked for. It uses idle
   cores: each frame costs 10 to 30% more CPU time, plus memory. mjpeg at a bit

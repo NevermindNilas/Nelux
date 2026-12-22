@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.27.0] - 2026-12-22
 
 ### Added
 
@@ -31,6 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the first 40 frames or so and this does not (-37% at 24 frames, -13% at
   96). Not used for frames of 300 macroblocks or fewer, or with `threads`,
   `qmin`, `maxrate` or similar options.
+
+### Changed
+
+- **Encoding takes less CPU time per frame, for the same output.** The bundled
+  FFmpeg is now TAS-FFMPEG v9.0.2-1: the same FFmpeg 9.0.2, with patches to it,
+  x264 and x265 (`patches/` in that repository). On x86-64 with AVX2, at 720p
+  and the codec's own quality: libx265 17% less at `veryfast` (207 -> 243 fps)
+  and 22% at `medium` (156 -> 186 fps); libx264 4 to 7% at `medium` and next to
+  nothing at `veryfast`. One thread at 1080p: prores_ks 4.6 to 5.4x faster;
+  prores_aw, magicyuv, `dnxhr_hqx` and `dnxhr_444` about 2x; utvideo 1.9x;
+  ffvhuff 1.2x. 10-bit input with samples above 1023, which is invalid, can
+  come out differently.
 
 ### Fixed
 
