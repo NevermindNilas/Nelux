@@ -406,14 +406,10 @@ void BatchDecoder::copyFrameToOutput(
         // keeps swscale's SWS_CS_DEFAULT (== ITU601) coefficients, so a bt709
         // clip came out of the batch API mis-coloured by up to 40/255 while the
         // iterate path on the same reader was byte-exact against ffmpeg.
-        // Mirrors conversion/cpu/AutoToRGB.hpp so the two paths cannot drift:
-        // UNSPECIFIED folds to BT.470BG (libswscale's own default, which is what
-        // ffmpeg/torchcodec do for untagged clips), and the RGB destination is
-        // always full range.
-        AVColorSpace coeff_cs = frame->colorspace;
-        if (coeff_cs == AVCOL_SPC_UNSPECIFIED)
-            coeff_cs = AVCOL_SPC_BT470BG;
-        const int* srcCoeffs = sws_getCoefficients(coeff_cs);
+        // swsSourceMatrix is shared with conversion/cpu/AutoToRGB.hpp so the two
+        // paths cannot drift; the RGB destination is always full range.
+        const int* srcCoeffs = nelux::conversion::cpu::swsSourceMatrix(
+            static_cast<AVPixelFormat>(frame->format), frame->colorspace, AVCOL_SPC_BT709);
         const int* dstCoeffs = sws_getCoefficients(AVCOL_SPC_BT709);
         const int srcRange = (srcRangeEnum == AVCOL_RANGE_JPEG) ? 1 : 0;
 

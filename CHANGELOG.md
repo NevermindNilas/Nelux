@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`resize` shifted the colours of RGB sources**, by up to 22 levels of 255
+  (200,120,60 read as 193,116,63), in the reader and in `get_batch` on it.
+  swscale scales RGB through YUV, and it was given BT.709 for the way in and
+  BT.601 for the way out; both are now the same matrix. YUV and gray sources,
+  and reads without `resize`, are unchanged.
+
 ## [0.27.0] - 2026-12-22
 
 ### Added

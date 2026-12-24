@@ -27,6 +27,24 @@ namespace conversion
 namespace cpu
 {
 
+// The inverse (YUV -> RGB) matrix to give sws_setColorspaceDetails for a source
+// frame, next to @p dstColorspace as the forward one.
+//
+// An RGB or palette source has no matrix of its own, but swscale still scales it
+// through YUV: in with the forward (destination) table, out with the inverse
+// (source) one. The two must be the same matrix or the colours shift: BT.601
+// against BT.709 moved a resized RGB frame by up to 22 levels of 255.
+// Any other untagged source gets BT.470BG (BT.601 PAL), libswscale's own default.
+inline const int* swsSourceMatrix(AVPixelFormat srcFmt, AVColorSpace srcColorspace,
+                                  AVColorSpace dstColorspace)
+{
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(srcFmt);
+    if (desc && (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)))
+        return sws_getCoefficients(dstColorspace);
+    return sws_getCoefficients(srcColorspace == AVCOL_SPC_UNSPECIFIED ? AVCOL_SPC_BT470BG
+                                                                    : srcColorspace);
+}
+
 /**
  * @brief Robust color-accurate converter dynamically handling pixel formats to RGB24.
  */
@@ -629,14 +647,7 @@ class AutoToRGBConverter
             if (!sws_ctx)
                 throw std::runtime_error("Failed to initialize swsContext");
 
-            // For sws_setColorspaceDetails we still need a concrete matrix
-            // when UNSPECIFIED; pass BT.470BG (BT.601 PAL) which is
-            // libswscale's own default.
-            AVColorSpace coeff_cs = src_colorspace;
-            if (coeff_cs == AVCOL_SPC_UNSPECIFIED)
-                coeff_cs = AVCOL_SPC_BT470BG;
-
-            const int* srcCoeffs = sws_getCoefficients(coeff_cs);
+            const int* srcCoeffs = swsSourceMatrix(src_fmt, src_colorspace, AVCOL_SPC_BT709);
             const int* dstCoeffs = sws_getCoefficients(AVCOL_SPC_BT709);
             const int srcRange = (src_color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
 

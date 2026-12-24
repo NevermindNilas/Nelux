@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 import torch
 
-from nelux import VideoEncoder, VideoReader
+from nelux import VideoEncoder, VideoReader, probe
 
 ALL_FILTERS = ["fast_bilinear", "bilinear", "bicubic", "experimental", "neighbor",
                "area", "bicublin", "gauss", "sinc", "lanczos", "spline"]
@@ -156,3 +156,50 @@ def test_nvdec_nondefault_filter_rejected(hf_clip):
     with pytest.raises((ValueError, RuntimeError)):
         VideoReader(str(hf_clip), resize=(160, 120), resize_filter="lanczos",
                     decode_accelerator="nvdec")
+
+
+# --- RGB sources ------------------------------------------------------------
+# swscale scales RGB through YUV. nelux gave it BT.709 for the way in and the
+# (untagged) source's BT.601 for the way out: up to 22 levels of colour shift.
+
+RGB_BARS = np.array([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255),
+                     (0, 0, 0), (128, 128, 128), (200, 120, 60), (60, 120, 200)],
+                    np.uint8)
+
+
+def _bar_centres(frame: np.ndarray) -> np.ndarray:
+    bar = frame.shape[1] // len(RGB_BARS)
+    return frame[frame.shape[0] // 2, bar // 2::bar].astype(int)
+
+
+@pytest.fixture(scope="module", params=[
+    ("ffv1", "bgr0"), ("ffv1", "gbrp10le"), ("utvideo", "gbrp")], ids=lambda p: p[1])
+def rgb_bars_clip(request, tmp_path_factory):
+    codec, pixel_format = request.param
+    p = tmp_path_factory.mktemp("resize_rgb") / f"{pixel_format}.mkv"
+    row = np.repeat(RGB_BARS, SRC_W // len(RGB_BARS), 0)
+    frame = torch.from_numpy(np.repeat(row[None], SRC_H, 0).copy())
+    _encode(p, [frame] * 2, pixel_format=pixel_format, codec=codec)
+    assert probe(str(p))["pixel_format"] == pixel_format
+    return p
+
+
+@pytest.mark.parametrize("size", [(160, 120), (640, 480), (320, 120)])
+def test_rgb_source_keeps_its_colours(rgb_bars_clip, size):
+    plain = _np(next(iter(VideoReader(str(rgb_bars_clip)))))
+    step = 257 if plain.dtype == np.uint16 else 1
+    assert np.abs(_bar_centres(plain) / step - RGB_BARS).max() <= 3  # encoder rounding
+    got = _first_resized(rgb_bars_clip, "bilinear", size)
+    assert np.abs(_bar_centres(got) - _bar_centres(plain)).max() <= step
+
+
+def test_rgb_source_batch_resize_keeps_its_colours(tmp_path):
+    p = tmp_path / "bars.mkv"
+    row = np.repeat(RGB_BARS, SRC_W // len(RGB_BARS), 0)
+    frame = torch.from_numpy(np.repeat(row[None], SRC_H, 0).copy())
+    _encode(p, [frame] * 3, pixel_format="bgr0", codec="ffv1")
+    plain = _bar_centres(_np(next(iter(VideoReader(str(p))))))
+    batch = VideoReader(str(p), resize=(160, 120)).get_batch([0, 2])
+    assert tuple(batch.shape) == (2, 120, 160, 3)
+    for got in batch:
+        assert np.abs(_bar_centres(_np(got)) - plain).max() <= 1
