@@ -1,4 +1,10 @@
 
+### **Version 0.27.1 (2026-12-24)**
+
+- **`resize` shifted the colours of RGB sources**, by up to 22 levels of 255,
+  in the reader and in `get_batch`. YUV and gray sources, and reads without
+  `resize`, are unchanged.
+
 ### **Version 0.27.0 (2026-12-22)**
 
 - **Encoding takes less CPU time per frame, for the same output**, with the new
