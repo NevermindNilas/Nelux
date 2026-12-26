@@ -34,7 +34,6 @@ jobs:
         uses: actions/setup-python@v4
         with:
           python-version: ${{ matrix.python-version }}
-          cache: "pip"
 
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -42,8 +41,17 @@ jobs:
       - name: Upgrade pip & install deps
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install scikit-build-core pybind11 numpy ninja
-          python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu132
+          python -m pip install scikit-build-core pybind11 numpy ninja uv
+
+      # 2 GB, so it installs while the steps below run, and "Wait for PyTorch"
+      # joins it before the build. No pip cache: restoring 2 GB took as long as
+      # downloading it, and they put the repository over its 10 GB cache limit.
+      - name: Install PyTorch (CUDA)
+        id: torch
+        background: true
+        run: >-
+          uv pip install --system --no-cache torch==2.15.0 torchvision==0.29.2
+          --index-url https://download.pytorch.org/whl/cu132
 
       - name: Cache vcpkg
         uses: actions/cache@v4
@@ -133,6 +141,9 @@ jobs:
             find "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}" -name "host_config.h" || true
             exit 1
           fi
+
+      - name: Wait for PyTorch
+        wait: torch
 
       - name: Build Windows wheel
         shell: bash
@@ -280,7 +291,10 @@ jobs:
             exit 1
           }
 
+      # Runs beside the range gate; joined before the upload.
       - name: Verify import on CPU-only torch at the stable-ABI floor
+        id: floor
+        background: true
         shell: powershell
         run: |
           # Fresh env with CPU-only torch 2.14.0: the oldest torch the wheel
@@ -319,6 +333,9 @@ jobs:
         with:
           artifact-name: range-gate-windows-${{ matrix.python-version }}
 
+      - name: Wait for the stable-ABI floor check
+        wait: floor
+
       - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
@@ -348,6 +365,20 @@ jobs:
           echo "${PYBIN}" >> $GITHUB_PATH
           "${PYBIN}/python" --version
 
+      - name: Upgrade pip & install Python build deps
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel uv
+
+      # 2 GB, so it installs while the steps below run, and "Wait for PyTorch"
+      # joins it before the build.
+      - name: Install PyTorch (CUDA)
+        id: torch
+        background: true
+        run: |
+          uv pip install --system --no-cache torch==2.15.0 torchvision==0.29.2 \
+            --index-url https://download.pytorch.org/whl/cu132
+
       - name: Install system build deps (RHEL8)
         run: |
           dnf install -y --setopt=install_weak_deps=False \
@@ -357,16 +388,6 @@ jobs:
             zip unzip tar xz git which perl-IPC-Cmd \
             nasm
           gcc --version
-
-      - name: Upgrade pip & install Python build deps
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel
-
-      - name: Install PyTorch (CUDA)
-        run: |
-          python -m pip install torch==2.15.0 torchvision==0.29.2 \
-            --index-url https://download.pytorch.org/whl/cu132
 
       - name: Install CUDA toolkit (RHEL8)
         run: |
@@ -415,6 +436,9 @@ jobs:
         run: |
           chmod +x tools/download_ffmpeg.sh
           ./tools/download_ffmpeg.sh
+
+      - name: Wait for PyTorch
+        wait: torch
 
       - name: Build Linux wheel
         env:
@@ -488,7 +512,10 @@ jobs:
           export FFMPEG_BIN="${GITHUB_WORKSPACE}/external/ffmpeg/bin"
           python tests/wheel_smoke_test.py
 
+      # Runs beside the range gate; joined before the upload.
       - name: Verify import on CPU-only torch at the stable-ABI floor
+        id: floor
+        background: true
         run: |
           set -euo pipefail
           # Fresh env with CPU-only torch 2.14.0: the oldest torch the wheel
@@ -522,6 +549,9 @@ jobs:
         uses: ./.github/actions/range-gate
         with:
           artifact-name: range-gate-linux-${{ matrix.python }}
+
+      - name: Wait for the stable-ABI floor check
+        wait: floor
 
       - name: Upload Linux wheel
         uses: actions/upload-artifact@v4
@@ -562,7 +592,10 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install scikit-build-core pybind11 numpy ninja delocate
 
+      # Joined by "Wait for PyTorch" before the build.
       - name: Install PyTorch (CPU, arm64)
+        id: torch
+        background: true
         run: |
           python -m pip install torch==2.15.0 torchvision==0.29.2
 
@@ -600,6 +633,9 @@ jobs:
           # No longer Homebrew — see tools/ffmpeg.lock.
           chmod +x tools/download_ffmpeg.sh
           ./tools/download_ffmpeg.sh
+
+      - name: Wait for PyTorch
+        wait: torch
 
       - name: Build macOS wheel
         env:
@@ -659,7 +695,10 @@ jobs:
           export FFMPEG_BIN="${GITHUB_WORKSPACE}/external/ffmpeg/bin"
           python tests/wheel_smoke_test.py
 
+      # Runs beside the range gate; joined before the upload.
       - name: Verify import on torch at the stable-ABI floor
+        id: floor
+        background: true
         run: |
           # Fresh env with torch 2.14.0, the oldest torch the wheel supports
           # and a different release than it was built against.
@@ -681,6 +720,9 @@ jobs:
         uses: ./.github/actions/range-gate
         with:
           artifact-name: range-gate-macos-${{ matrix.python-version }}
+
+      - name: Wait for the stable-ABI floor check
+        wait: floor
 
       - name: Upload macOS wheel
         uses: actions/upload-artifact@v4
