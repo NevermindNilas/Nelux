@@ -34,7 +34,7 @@ jobs:
       - name: Upgrade pip & install deps
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install scikit-build-core pybind11 numpy ninja uv
+          python -m pip install scikit-build-core pybind11 numpy ninja uv==0.14.0
 
       # 2 GB, so it installs while the steps below run, and "Wait for PyTorch"
       # joins it before the build. No pip cache: restoring 2 GB took as long as
