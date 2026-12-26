@@ -94,14 +94,19 @@ jobs:
           # dependency any more.
           ./tools/download_ffmpeg.ps1 -Force
 
+      # Only what the build uses. The full local installer spent about 8 minutes
+      # on Nsight, NPP, cuBLAS and so on, none of which is linked or shipped.
+      #   nvcc nvvm crt : the CUDA compiler
+      #   cudart thrust : headers, cudart_static (thrust is the CCCL headers)
+      #   nvjpeg*       : nvjpeg.h, and nvjpeg64_13.dll which ships in the wheel
+      #   documentation : EULA.txt, which ships in the wheel next to nvjpeg
       - name: Setup CUDA toolkit
-        uses: Jimver/cuda-toolkit@v0.2.30
+        uses: Jimver/cuda-toolkit@v0.2.36
         id: cuda-toolkit
         with:
           cuda: "13.1.0"
-          method: "local"
-          use-github-cache: true
-          use-local-cache: true
+          method: "network"
+          sub-packages: '["nvcc", "nvvm", "crt", "cudart", "thrust", "nvjpeg", "nvjpeg_dev", "documentation"]'
 
       - name: Verify and Fix CUDA installation
         shell: bash
@@ -239,6 +244,10 @@ jobs:
         shell: bash
         run: |
           python tools/verify_wheel_ffmpeg.py dist/*.whl
+          # CMake skips both without an error when the toolkit lacks them.
+          python -m zipfile -l dist/*.whl > contents.txt
+          grep -q '^nelux/nvjpeg64_13.dll ' contents.txt
+          grep -q '^nelux/licenses/cuda/EULA.txt ' contents.txt
 
       - name: Test wheel (import + real decode smoke test)
         shell: powershell
@@ -364,7 +373,12 @@ jobs:
           dnf config-manager --add-repo \
             https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
           dnf clean all
-          dnf install -y cuda-toolkit-13-1
+          # Only what the build uses; the cuda-toolkit-13-1 metapackage is 3.8 GB
+          # with Nsight, cuBLAS and so on. nvjpeg and EULA.txt (documentation)
+          # ship in the wheel.
+          dnf install -y --setopt=install_weak_deps=False \
+            cuda-nvcc-13-1 cuda-cudart-devel-13-1 \
+            libnvjpeg-13-1 libnvjpeg-devel-13-1 cuda-documentation-13-1
           echo "CUDA_HOME=/usr/local/cuda-13.1" >> $GITHUB_ENV
           echo "/usr/local/cuda-13.1/bin" >> $GITHUB_PATH
 
@@ -461,6 +475,10 @@ jobs:
       - name: Verify the wheel ships FFmpeg and its licences
         run: |
           python tools/verify_wheel_ffmpeg.py dist/*.whl
+          # CMake skips both without an error when the toolkit lacks them.
+          python -m zipfile -l dist/*.whl > contents.txt
+          grep -q '^nelux/libnvjpeg.so ' contents.txt
+          grep -q '^nelux/licenses/cuda/EULA.txt ' contents.txt
 
       - name: Test wheel (import + real decode smoke test)
         run: |

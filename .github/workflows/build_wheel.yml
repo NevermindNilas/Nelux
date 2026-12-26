@@ -87,14 +87,19 @@ jobs:
           # dependency any more.
           ./tools/download_ffmpeg.ps1 -Force
 
+      # Only what the build uses. The full local installer spent about 8 minutes
+      # on Nsight, NPP, cuBLAS and so on, none of which is linked or shipped.
+      #   nvcc nvvm crt : the CUDA compiler
+      #   cudart thrust : headers, cudart_static (thrust is the CCCL headers)
+      #   nvjpeg*       : nvjpeg.h, and nvjpeg64_13.dll which ships in the wheel
+      #   documentation : EULA.txt, which ships in the wheel next to nvjpeg
       - name: Setup CUDA toolkit
-        uses: Jimver/cuda-toolkit@v0.2.30
+        uses: Jimver/cuda-toolkit@v0.2.36
         id: cuda-toolkit
         with:
           cuda: "13.1.0"
-          method: "local"
-          use-github-cache: true
-          use-local-cache: true
+          method: "network"
+          sub-packages: '["nvcc", "nvvm", "crt", "cudart", "thrust", "nvjpeg", "nvjpeg_dev", "documentation"]'
 
       - name: Verify and Fix CUDA installation
         shell: bash
@@ -267,6 +272,10 @@ jobs:
           # Assert the DLLs and the GPL paper trail are actually inside it, with
           # the soname majors tools/ffmpeg.lock pins.
           python tools/verify_wheel_ffmpeg.py dist/*.whl
+          # CMake skips both without an error when the toolkit lacks them.
+          python -m zipfile -l dist/*.whl > contents.txt
+          grep -q '^nelux/nvjpeg64_13.dll ' contents.txt
+          grep -q '^nelux/licenses/cuda/EULA.txt ' contents.txt
 
       - name: Test wheel (import + real decode smoke test)
         shell: powershell
