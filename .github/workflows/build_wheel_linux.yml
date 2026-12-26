@@ -33,7 +33,7 @@ jobs:
       - name: Upgrade pip & install Python build deps
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel uv
+          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel uv==0.14.0
 
       # 2 GB, so it installs while the steps below run, and "Wait for PyTorch"
       # joins it before the build.
