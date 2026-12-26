@@ -612,6 +612,13 @@ if(NELUX_ENABLE_CUDA)
 
     nelux_apply_perf_flags(NeluxCuda)
 
+    # Compile the architectures of one .cu file in parallel (0 = one thread per
+    # CPU). RGBToYUVExact.cu for all seven outlasts every C++ file otherwise,
+    # and holds up the link on its own. The device code does not change.
+    target_compile_options(NeluxCuda PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--threads=0>
+    )
+
     if(NELUX_ENABLE_CUDA_FAST_MATH)
       target_compile_options(NeluxCuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
