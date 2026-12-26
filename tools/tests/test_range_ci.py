@@ -27,6 +27,19 @@ def test_all_wheel_build_jobs_gate_before_upload():
             assert "continue-on-error" not in steps[gates[0]]
 
 
+def test_background_steps_are_joined_before_upload():
+    # A background step fails the job at its wait, so the wait must come first.
+    for name in ("build_wheel.yml", "build_wheel_linux.yml", "build_wheel_macos.yml", "createRelease.yaml"):
+        for job_name, job in load(".github/workflows/" + name)["jobs"].items():
+            steps = job["steps"]
+            uploads = [i for i, step in enumerate(steps) if step.get("name", "").startswith("Upload ")]
+            for i, step in enumerate(steps):
+                if step.get("background") == "true":
+                    joins = [j for j, s in enumerate(steps) if s.get("wait") == step["id"]]
+                    assert len(joins) == 1 and i < joins[0] < min(uploads), (name, job_name, step["id"])
+                    assert "continue-on-error" not in step and "continue-on-error" not in steps[joins[0]]
+
+
 def test_releases_depend_on_all_gated_builds():
     workflow = load(".github/workflows/createRelease.yaml")
     assert set(workflow["jobs"]["release"]["needs"]) == {"build-windows", "build-linux", "build-macos"}

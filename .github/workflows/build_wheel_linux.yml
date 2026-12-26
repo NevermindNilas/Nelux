@@ -30,6 +30,20 @@ jobs:
           echo "${PYBIN}" >> $GITHUB_PATH
           "${PYBIN}/python" --version
 
+      - name: Upgrade pip & install Python build deps
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel uv
+
+      # 2 GB, so it installs while the steps below run, and "Wait for PyTorch"
+      # joins it before the build.
+      - name: Install PyTorch (CUDA)
+        id: torch
+        background: true
+        run: |
+          uv pip install --system --no-cache torch==2.15.0 torchvision==0.29.2 \
+            --index-url https://download.pytorch.org/whl/cu132
+
       - name: Install system build deps (RHEL8)
         run: |
           dnf install -y --setopt=install_weak_deps=False \
@@ -40,16 +54,6 @@ jobs:
             nasm
           # gcc-toolset-14 is already the default on manylinux_2_28.
           gcc --version
-
-      - name: Upgrade pip & install Python build deps
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install scikit-build-core pybind11 numpy ninja auditwheel
-
-      - name: Install PyTorch (CUDA)
-        run: |
-          python -m pip install torch==2.15.0 torchvision==0.29.2 \
-            --index-url https://download.pytorch.org/whl/cu132
 
       - name: Install CUDA toolkit (RHEL8)
         run: |
@@ -97,6 +101,9 @@ jobs:
           chmod +x tools/download_ffmpeg.sh
           ./tools/download_ffmpeg.sh
           ls -l external/ffmpeg/lib | head -30
+
+      - name: Wait for PyTorch
+        wait: torch
 
       - name: Build Linux wheel
         env:
