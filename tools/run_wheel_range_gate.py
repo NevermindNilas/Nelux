@@ -109,9 +109,13 @@ def run(args):
         corpus = stage / "corpus"
         manifest = stage / "manifest.json"
         generate(corpus, manifest, str(ffmpeg_bin))
+        # One worker per core, at most 4: each one loads torch. The GPU gate
+        # stays serial, a GPU has few decode sessions.
+        jobs = 1 if args.require_nvdec else min(4, os.process_cpu_count() or 1)
         command = [str(python), str(REPO / "tools" / "range_corpus.py"), "run",
                    "--root", str(corpus), "--manifest", str(manifest), "--output", str(output / "corpus"),
-                   "--ffmpeg-bin", str(ffmpeg_bin), "--trials", "8", "--min-successful-files", "6"]
+                   "--ffmpeg-bin", str(ffmpeg_bin), "--trials", "8", "--min-successful-files", "6",
+                   "--jobs", str(jobs)]
         if args.require_nvdec:
             command += ["--backends", "cpu", "nvdec"]
         # subprocess inherits the clean wheel-only environment. The controller

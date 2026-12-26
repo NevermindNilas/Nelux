@@ -170,6 +170,41 @@ def bounded_process(command, timeout, log, *, cwd=None, env=None):
             raise
 
 
+def bounded_workers(jobs, timeout, output, parallel):
+    """Run one worker process per job, at most `parallel` at a time.
+
+    Yields (index, exit code, expired, seconds) as workers finish. Everything
+    stays on the calling thread, so the SystemExit raised for an enclosing
+    deadline still reaches the cleanup and stops every active worker.
+    """
+    active, waiting = {}, list(enumerate(jobs))
+    try:
+        while active or waiting:
+            while waiting and len(active) < parallel:
+                index, job = waiting.pop(0)
+                stem = output / Path(job["result_path"]).stem
+                job_path = Path(f"{stem}-job.json")
+                write_json(job_path, job)
+                with Path(f"{stem}.log").open("wb") as log:
+                    process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", str(job_path)],
+                                               stdout=log, stderr=subprocess.STDOUT, cwd=output,
+                                               start_new_session=os.name != "nt")
+                active[index] = (process, time.monotonic())
+            time.sleep(0.02)
+            for index, (process, started) in list(active.items()):
+                elapsed = time.monotonic() - started
+                expired = process.poll() is None and elapsed > timeout
+                if expired:
+                    stop_process_tree(process)
+                elif process.returncode is None:
+                    continue
+                del active[index]
+                yield index, process.returncode, expired, elapsed
+    finally:
+        for process, _ in active.values():
+            stop_process_tree(process)
+
+
 def frame_cases(count, rng, trials):
     cases = [("single", [(0, min(1, count))]),
              ("tail", [(max(0, count - 3), count + 2)]),
@@ -441,7 +476,9 @@ def validate_corpus(args):
         raise ValueError("Output directory must be fresh, so stale results cannot be reused")
     output.mkdir(parents=True, exist_ok=True)
     ffmpeg, ffprobe = resolve_tool("ffmpeg", args.ffmpeg_bin), resolve_tool("ffprobe", args.ffmpeg_bin)
-    results = []
+    # Resolved up front, so the numbering and the report order do not depend on
+    # which worker finishes first.
+    jobs = []
     for entry in selected:
         path = (Path(args.root) / entry["path"]).resolve()
         if not path.is_file() or sha256(path) != entry["sha256"]:
@@ -449,33 +486,34 @@ def validate_corpus(args):
         for backend in args.backends:
             modes = (False, True) if backend == "cpu" else (True,)
             for prefetch in modes:
-                prefix = f"{len(results):05d}-{backend}-prefetch{int(prefetch)}"
-                job = {"entry": entry, "path": str(path), "backend": backend, "prefetch": prefetch,
-                       "source_tree": args.source_tree, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
-                       "seed": args.seed, "trials": args.trials, "max_pixel_error": args.max_pixel_error,
-                       "max_mse": getattr(args, "nvdec_max_mse", 4.0) if backend == "nvdec" else args.max_mse,
-                       "reference_log": str(output / (prefix + "-ffmpeg.log")),
-                       "result_path": str(output / (prefix + ".json"))}
-                job_path = output / (prefix + "-job.json")
-                write_json(job_path, job)
-                started = time.monotonic()
-                code, expired = bounded_process([sys.executable, str(Path(__file__).resolve()), "_worker", str(job_path)],
-                                                args.timeout, output / (prefix + ".log"), cwd=output)
-                result_path = Path(job["result_path"])
-                if expired or code != 0 or not result_path.is_file():
-                    result = {"id": entry["id"], "backend": backend,
-                              "outcome": "timeout" if expired else "crash", "exit_code": code}
-                else:
-                    result = json.loads(result_path.read_text())
-                result.update(prefetch=prefetch, elapsed_seconds=round(time.monotonic() - started, 3), artifact_prefix=prefix)
-                results.append(result)
-                print(f"{entry['id']} {backend}/prefetch={prefetch}: {result['outcome']}", flush=True)
-                report = {"schema_version": 1, "complete": False, "manifest_sha256": sha256(args.manifest), "split": args.split,
-                          "seed": args.seed, "trials_per_file": args.trials,
-                          "thresholds": {"max_pixel_error": args.max_pixel_error, "cpu_max_mse": args.max_mse,
-                                         "nvdec_max_mse": getattr(args, "nvdec_max_mse", 4.0)},
-                          "results": results, "summary": summarize(results, selected, args.split)}
-                write_json(output / "report.json", report)
+                prefix = f"{len(jobs):05d}-{backend}-prefetch{int(prefetch)}"
+                jobs.append({"entry": entry, "path": str(path), "backend": backend, "prefetch": prefetch,
+                             "source_tree": args.source_tree, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
+                             "seed": args.seed, "trials": args.trials, "max_pixel_error": args.max_pixel_error,
+                             "max_mse": getattr(args, "nvdec_max_mse", 4.0) if backend == "nvdec" else args.max_mse,
+                             "reference_log": str(output / (prefix + "-ffmpeg.log")),
+                             "result_path": str(output / (prefix + ".json"))})
+    finished = {}
+    for index, code, expired, elapsed in bounded_workers(jobs, args.timeout, output, getattr(args, "jobs", 1)):
+        job = jobs[index]
+        result_path = Path(job["result_path"])
+        if expired or code != 0 or not result_path.is_file():
+            result = {"id": job["entry"]["id"], "backend": job["backend"],
+                      "outcome": "timeout" if expired else "crash", "exit_code": code}
+        else:
+            result = json.loads(result_path.read_text())
+        result.update(prefetch=job["prefetch"], elapsed_seconds=round(elapsed, 3), artifact_prefix=result_path.stem)
+        finished[index] = result
+        results = [finished[i] for i in sorted(finished)]
+        print(f"{job['entry']['id']} {job['backend']}/prefetch={job['prefetch']}: {result['outcome']}", flush=True)
+        report = {"schema_version": 1, "complete": False, "manifest_sha256": sha256(args.manifest), "split": args.split,
+                  "seed": args.seed, "trials_per_file": args.trials,
+                  "thresholds": {"max_pixel_error": args.max_pixel_error, "cpu_max_mse": args.max_mse,
+                                 "nvdec_max_mse": getattr(args, "nvdec_max_mse", 4.0)},
+                  "results": results, "summary": summarize(results, selected, args.split)}
+        write_json(output / "report.json", report)
+    if len(finished) != len(jobs):
+        raise RuntimeError("Corpus workers were lost")
     failed = any(r["outcome"] in BAD_OUTCOMES or
                  (r["outcome"] == "safe_rejection" and not r.get("expected")) for r in results)
     successful_files = {r["id"] for r in results if r["outcome"] == "pass"}
@@ -505,6 +543,7 @@ def main(argv=None):
     run.add_argument("--seed", type=int, default=20260914)
     run.add_argument("--trials", type=int, default=16)
     run.add_argument("--timeout", type=float, default=300)
+    run.add_argument("--jobs", type=int, default=1, help="Worker processes to run at the same time")
     run.add_argument("--max-pixel-error", type=int, default=3)
     run.add_argument("--max-mse", type=float, default=1.0)
     run.add_argument("--nvdec-max-mse", type=float, default=4.0,
@@ -531,8 +570,8 @@ def main(argv=None):
             document = index_corpus(args.root, args.manifest, args.holdout_fraction, args.seed, args.group_map)
             print(dict(Counter(e["split"] for e in document["files"])))
             return 0
-        if args.trials < 1 or args.timeout <= 0 or not math.isfinite(args.timeout) or args.min_successful_files < 1:
-            raise ValueError("trials, timeout and min-successful-files must be positive")
+        if args.trials < 1 or args.timeout <= 0 or not math.isfinite(args.timeout) or args.min_successful_files < 1 or args.jobs < 1:
+            raise ValueError("trials, timeout, jobs and min-successful-files must be positive")
         if not 0 <= args.max_pixel_error <= 255 or not math.isfinite(args.max_mse) or args.max_mse < 0:
             raise ValueError("Invalid pixel comparison thresholds")
         if not math.isfinite(args.nvdec_max_mse) or args.nvdec_max_mse < 0:

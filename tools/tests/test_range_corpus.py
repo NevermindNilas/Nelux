@@ -118,6 +118,41 @@ def test_timeout_stops_descendant_processes(tmp_path):
     assert heartbeat.read_text() == value
 
 
+def test_parallel_workers_report_each_outcome(tmp_path, monkeypatch):
+    fake = tmp_path / "worker.py"
+    fake.write_text("import json,os,pathlib,sys,time\n"
+                    "job = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
+                    "time.sleep(job['sleep'])\nos._exit(job['code'])\n")
+    monkeypatch.setattr(corpus, "__file__", str(fake))
+    plans = [(0, 0), (30, 0), (0, 7), (.1, 0), (0, 3)]
+    jobs = [{"sleep": sleep, "code": code, "result_path": str(tmp_path / f"{i}.json")}
+            for i, (sleep, code) in enumerate(plans)]
+    seen = {i: (code, expired) for i, code, expired, _ in corpus.bounded_workers(jobs, 5, tmp_path, 3)}
+    assert set(seen) == set(range(5))
+    assert seen[1][1] and seen[1][0] != 0
+    assert [seen[i] for i in (0, 2, 3, 4)] == [(0, False), (7, False), (0, False), (3, False)]
+
+
+def test_interrupted_parallel_run_stops_its_workers(tmp_path, monkeypatch):
+    fake = tmp_path / "worker.py"
+    fake.write_text("import json,pathlib,sys,time\n"
+                    "p = pathlib.Path(json.loads(pathlib.Path(sys.argv[2]).read_text())['beat'])\n"
+                    "while True:\n    p.write_text(str(time.monotonic()))\n    time.sleep(.03)\n")
+    monkeypatch.setattr(corpus, "__file__", str(fake))
+    beat = tmp_path / "beat.txt"
+    quick = {"beat": str(tmp_path / "missing" / "beat.txt"), "result_path": str(tmp_path / "0.json")}
+    slow = {"beat": str(beat), "result_path": str(tmp_path / "1.json")}
+    workers = corpus.bounded_workers([quick, slow], 30, tmp_path, 2)
+    assert next(workers)[0] == 0
+    deadline = time.monotonic() + 10
+    while not beat.exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    workers.close()
+    value = beat.read_text()
+    time.sleep(.15)
+    assert beat.read_text() == value
+
+
 def test_half_open_negative_and_eof_reference():
     assert corpus.expected_ordinals([(0, 2), (-2, -1), (10, 12)], 5) == [(0, 0), (0, 1), (1, 3)]
 
