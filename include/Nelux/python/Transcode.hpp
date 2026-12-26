@@ -14,12 +14,12 @@ namespace nelux
  * ffmpeg CLI would (nelux.transcode).
  *
  * Returns a dict with codec, width, height, fps, pixel_format and options.
- * The pixel format is the source's own when @p codec accepts it, else the
- * closest one it does (avcodec_find_best_pix_fmt_of_list); @p pixelFormat
- * overrides that choice. options carries the source's colour description
- * (colorspace, color_range, color_primaries, color_trc), its chroma sample
- * location while the pixel format is unchanged, and its sample aspect ratio,
- * exactly as `ffmpeg -i src -c:v codec` copies them from the decoded frames.
+ * The pixel format is one @p codec takes: @p pixelFormat or the source's own
+ * when it does, else the closest to it. options carries, for that format, the
+ * source's colour description (colorspace, color_range, color_primaries,
+ * color_trc), its chroma sample location while the pixel format is unchanged,
+ * and its sample aspect ratio, as `ffmpeg -i src -c:v codec` copies them from
+ * the decoded frames.
  * Raises for a source without video and for hardware encoders other than
  * NVENC, which the native path does not drive.
  */

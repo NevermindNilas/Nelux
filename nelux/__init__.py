@@ -504,6 +504,17 @@ class VideoReader(TemporalMixin, BatchMixin, _VideoReaderBase):
                 self._source_owner.cleanup()
                 self._source_owner = None
             raise
+        self._warn_unsupported_matrix()
+
+    def _warn_unsupported_matrix(self):
+        matrix = self._unsupported_matrix()
+        if matrix:
+            import warnings
+
+            warnings.warn(
+                f"Nelux cannot decode the colour matrix '{matrix}' this stream is tagged with; "
+                "its frames are converted with another matrix and their colours will be off.",
+                RuntimeWarning, stacklevel=3)
 
     def close(self):
         super().close()
@@ -511,7 +522,8 @@ class VideoReader(TemporalMixin, BatchMixin, _VideoReaderBase):
             self._source_owner.cleanup()
             self._source_owner = None
 
-    def create_encoder(self, output_path=None, *, format="mp4"):
+    def create_encoder(self, output_path=None, *, format="mp4", **options):
+        """A VideoEncoder of this reader's size and frame rate; its keywords win."""
         props = self.get_properties()
         fps = props["fps"]
         for prefix in ("avg_frame_rate", "r_frame_rate"):
@@ -519,8 +531,9 @@ class VideoReader(TemporalMixin, BatchMixin, _VideoReaderBase):
             if num > 0 and den > 0:
                 fps = num / den
                 break
-        return VideoEncoder(output_path, format=format, width=props["width"],
-                            height=props["height"], fps=fps)
+        return VideoEncoder(output_path, format=format,
+                            **{"width": props["width"], "height": props["height"], "fps": fps,
+                               **options})
 
     def __exit__(self, *args):
         try:
@@ -543,6 +556,7 @@ class VideoReader(TemporalMixin, BatchMixin, _VideoReaderBase):
             if old_owner is not None:
                 old_owner.cleanup()
         self._source_owner = owner
+        self._warn_unsupported_matrix()
 
     def __del__(self):
         # FFmpeg must close its file handle before Windows can remove the spool.

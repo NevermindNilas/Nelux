@@ -16,7 +16,7 @@ __ffmpeg_version__: str
 class _ImageCodecCache:
     def __init__(self) -> None: ...
     def clear(self) -> None: ...
-def _decode_jpegs_cuda(encoded: Sequence[bytes], regions: Sequence[tuple[int, int, int, int] | None], device: int, cache: _ImageCodecCache) -> list[torch.Tensor]: ...
+def _decode_jpegs_cuda(encoded: Sequence[bytes], regions: Sequence[tuple[int, int, int, int] | None], device: int, cache: _ImageCodecCache) -> list[torch.Tensor | None]: ...
 def _decode_image_cpu(encoded: bytes | None, source: str, channels: int, force_8bit: bool) -> torch.Tensor | None: ...
 def _encode_jpeg_cuda(image: torch.Tensor, quality: int, subsampling: int, cache: _ImageCodecCache) -> torch.Tensor: ...
 def _encode_jpeg_cpu(image: torch.Tensor, quality: int, subsampling: int) -> torch.Tensor: ...
@@ -132,11 +132,12 @@ class VideoReader:
                 fanout fps). Smaller values lower CPU usage with a corresponding fps drop.
             color_format (str, optional): Output color format. "rgb" (default) returns a
                 3-channel HWC RGB frame; "gray" (aliases: "grayscale", "l") returns a
-                single-channel HWC luma frame (shape H×W×1), derived from the source
-                colorspace/range by libswscale; "rgba" returns a 4-channel HWC frame
-                carrying the source alpha plane (ProRes 4444 / 4444 XQ, VP9 or PNG
-                with alpha). ProRes alpha is straight, not premultiplied; a source
-                without alpha yields a fully opaque plane, matching
+                single-channel HWC luma frame (shape H×W×1): a YUV source's own luma
+                expanded to full range, an RGB source weighted with BT.601; "rgba"
+                returns a 4-channel HWC frame carrying the source alpha plane (ProRes
+                4444 / 4444 XQ, PNG, WebP, HEVC with an alpha layer, or VP8/VP9 in
+                WebM/Matroska marked alpha_mode=1). Alpha is straight; premultiplied frames (OpenEXR) are
+                divided by it. A source without alpha yields a fully opaque plane, matching
                 ``ffmpeg -pix_fmt rgba``. Both "gray" and "rgba" are CPU-decode only
                 (decode_accelerator="cpu"), including batch decoding.
             resize_filter (str, optional): libswscale scaling kernel for the decoder-side
@@ -430,7 +431,10 @@ class VideoReader:
 
     def create_encoder(self, output_path: str) -> "VideoEncoder":
         """
-        Create a VideoEncoder matching this reader's video settings.
+        Create a VideoEncoder of this reader's size and frame rate.
+
+        nelux.VideoReader's also takes format= and any VideoEncoder keyword,
+        e.g. codec=, pixel_format= or options=; they win over the reader's.
 
         Args:
             output_path (str): Path for the output file.
@@ -466,6 +470,7 @@ class VideoReader:
     def _get_metadata_snapshot(self, exact: bool) -> dict[str, Any]: ...
     def _set_apply_rotation(self, enable: bool) -> None: ...
     def _get_frame_timing(self) -> list[tuple[float, float]]: ...
+    def _unsupported_matrix(self) -> str: ...
     def _get_frame_index(self) -> FrameIndex: ...
     def _set_frame_index(self, index: FrameIndex) -> None: ...
     def _get_approximate_frame_count(self) -> int: ...
@@ -558,6 +563,8 @@ class VideoEncoder:
         _memory_output: bool = False,
         _destination: Optional[Any] = None,
         _frame_rate: Optional[Tuple[int, int]] = None,
+        _decoded_frames: Optional[Dict[str, str]] = None,
+        _source_side_data: str = "",
     ) -> None:
         """
         Create a VideoEncoder; pass None for defaults.
@@ -573,11 +580,20 @@ class VideoEncoder:
         bit_rate=None encodes at 4 Mb/s unless a quality target (cq, or a
         crf/qp key in options) replaces it. bit_rate=0 forces no bit rate at
         all, like the ffmpeg CLI without ``-b:v``: the codec keeps its own
-        default rate control (libx264 runs CRF 23).
+        default rate control (libx264 runs CRF 23). vc2 and dnxhd keep their
+        own default rate with None too.
 
         pixel_format must be a name FFmpeg knows, else ValueError. A format
         the encoder cannot take falls back to one it can; the ``pixel_format``
-        property says which.
+        property says which. rawvideo in a format the container has no code
+        for raises RuntimeError.
+
+        The YUV matrix is BT.709 above 576 lines and BT.601 up to there, or
+        where the file cannot say BT.709; range limited; RGB and gray output
+        full range. The file is tagged to match. The ``options`` keys
+        colorspace, color_range, color_primaries and color_trc override this:
+        a colorspace the converter does not have raises ValueError, one (or a
+        range) the file cannot carry gives a RuntimeWarning. RGB output is tagged RGB full range whatever they say.
 
         muxer_options is a dict of AVOptions for the container, e.g.
         ``{"movflags": "+faststart"}``. They are set at construction, so a
@@ -676,7 +692,8 @@ class VideoEncoder:
         full-range** — values kept exactly, up to true 16-bit, with a lossless
         (ffv1) round-trip — ideal for depth maps and masks. Accepts uint8,
         uint16, int32 or float single-channel tensors; float ``[0, 1]`` is
-        scaled to the full output bit depth (round-to-nearest).
+        scaled to the full output bit depth (round-to-nearest). ``"grayf32le"`` stores the
+        values as 0.0-1.0.
 
         With a color output ``pixel_format`` (e.g. ``"yuv420p"``) a grayscale
         input is replicated to RGB, and an RGB input is encoded normally.

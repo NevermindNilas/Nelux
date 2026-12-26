@@ -5,7 +5,8 @@ the surface's size: a 321x240 picture came out 322 wide, a 320x241 one 241+1
 rows tall. The conversion kernels took the frame's size, not the output's, so
 the extra column skewed every row of a 321-wide frame (mean error 128) and the
 extra row went one row past the frame: into the next frame of a decode_batch
-tensor, or past the end of the tensor.
+tensor, or past the end of the tensor. Odd-sized VP8 is decoded in software
+instead, because CUVID drops its last column or row.
 """
 
 import shutil
@@ -58,8 +59,6 @@ def _nvdec_reader(path: Path):
 @pytest.mark.parametrize("encoder", ["libvpx", "libvpx-vp9"])
 @pytest.mark.parametrize("w, h", [(320, 241), (321, 240)])
 def test_batch_frames_stay_in_their_slots(tmp_path, encoder, w, h):
-    if encoder == "libvpx" and w & 1:
-        pytest.skip("NVDEC does not open odd-width VP8 here")
     reader = _nvdec_reader(_source(tmp_path, encoder, w, h))
     first, second = reader.frame_at(0).cpu(), reader.frame_at(1).cpu()
     batch = reader.decode_batch([1, 0]).cpu()

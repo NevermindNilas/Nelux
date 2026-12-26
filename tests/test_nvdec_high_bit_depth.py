@@ -27,13 +27,10 @@ a different broken implementation:
   likely way for this fix to silently regress, so it is tested directly.
 
 Tolerances. The CPU and NVDEC colour pipelines are libswscale and a CUDA kernel
-and never agree bit-exactly. On a clip that declares its colour space they agree
-to ~0.0026 normalised; on clips with no ``color_space`` tag they disagree by
-~0.027 because the two pick different default matrices -- a pre-existing
-difference that affects 8-bit sources identically (measured:
-tests/data/output_yuv420p8le.mp4 -> 0.0266) and has nothing to do with bit
-depth. So the tolerance is per clip rather than one loose global bound. The
-broken build sat at 0.48 on every clip.
+and never agree bit-exactly, but both take untagged video for BT.601, so on every
+clip they agree to ~0.0035 normalised. (NVDEC used to take untagged clips of HD
+size for BT.709, which put them ~0.027 apart.) The broken build sat at 0.48 on
+every clip.
 """
 
 import os
@@ -72,16 +69,15 @@ MIN_WIDENING_DISTANCE_LSB = 8.0
 # kernel, so on a pre-Ampere runner this file goes green with half the new
 # kernel surface unexercised -- the skip message says so.
 HIGH_BIT_DEPTH_CLIPS = [
-    (os.path.join(DATA, "output_yuv420p10le.mp4"), 0.05, None),
-    (os.path.join(DATA, "output_yuv420p12le.mp4"), 0.05, None),
-    (os.path.join(DATA, "output_yuv444p10le.mp4"), 0.05, (8, 0)),
+    (os.path.join(DATA, "output_yuv420p10le.mp4"), 0.005, None),
+    (os.path.join(DATA, "output_yuv420p12le.mp4"), 0.005, None),
+    (os.path.join(DATA, "output_yuv444p10le.mp4"), 0.005, (8, 0)),
     # FFmpeg 9 surfaces 12-bit 4:4:4 as YUV444P12MSB (8.x said YUV444P16), and
     # 10-bit 4:4:4 / 12-bit 4:2:0 above as YUV444P10MSB / P012. Each label
     # needs its own case in the CUDA decoder's conversion switch, so each one
     # gets a clip.
-    (os.path.join(DATA, "output_yuv444p12le.mp4"), 0.05, (8, 0)),
-    # The only clip in this list that declares color_space=bt709, so the CPU and
-    # NVDEC pipelines are directly comparable and the tolerance can be tight.
+    (os.path.join(DATA, "output_yuv444p12le.mp4"), 0.005, (8, 0)),
+    # The only clip in this list that declares color_space=bt709.
     (os.path.join(PIX_FMT_CLIPS, "yuv420p10le.mp4"), 0.005, None),
 ]
 

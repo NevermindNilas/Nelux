@@ -356,6 +356,8 @@ class VideoReader
     std::shared_ptr<nelux::IndexedDecoder::Index> getFrameIndex() const;
     void setFrameIndex(std::shared_ptr<nelux::IndexedDecoder::Index> index);
     void enableAsyncFrames();
+    // Name of the stream's matrix tag when decoding cannot honour it, else "".
+    std::string unsupportedMatrix() const;
     std::array<int64_t, 5> getSamplingStats() const;
     nelux::Tensor decodeBatchApproximate(const std::vector<int64_t>& indices);
     using TimedBatch = std::pair<nelux::Tensor, std::vector<std::pair<double, double>>>;

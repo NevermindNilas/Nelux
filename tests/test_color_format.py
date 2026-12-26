@@ -2,8 +2,8 @@
 
 Covers:
 - ``VideoReader(..., color_format="gray")`` returns single-channel HWC frames
-  (torch + numpy backends), whose luma matches the BT.601/709 luma of the RGB
-  decode (libswscale-derived, not a naive channel average).
+  (torch + numpy backends), whose luma is the source's own, matching the RGB
+  decode weighted with the source's matrix.
 - ``VideoEncoder.encode_frame`` accepts a 1-channel (H×W×1 or H×W) grayscale
   frame, replicated to RGB internally.
 - Invalid / unsupported combinations raise cleanly.
@@ -58,16 +58,21 @@ def test_gray_numpy_is_single_channel():
 
 
 def test_gray_matches_rgb_luma():
-    """Grayscale plane equals the BT.709 luma of the RGB decode of the same frame."""
+    """Grayscale plane equals the source's own luma, in the source's own matrix.
+
+    tests/test_color_decode.py checks each matrix against computed values.
+    """
     n = 30
-    rgb = _nth_frame(VideoReader(VIDEO_PATH), n).to(torch.float32)
+    reader = VideoReader(VIDEO_PATH)
+    kr, kb = (0.2126, 0.0722) if reader.properties["color_space"] == "bt709" else (0.299, 0.114)
+    rgb = _nth_frame(reader, n).to(torch.float32)
     gray = _nth_frame(VideoReader(VIDEO_PATH, color_format="gray"), n)[..., 0].to(
         torch.float32
     )
     assert gray.shape == rgb.shape[:2]
-    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    luma = kr * rgb[..., 0] + (1 - kr - kb) * rgb[..., 1] + kb * rgb[..., 2]
     mad = (gray - luma).abs().mean().item()
-    # libswscale limited-range BT.709 luma; a few LSB of rounding is expected.
+    # A few LSB of rounding and clipping is expected.
     assert mad < 5.0, f"grayscale not luma-correct (mean abs diff = {mad})"
 
 
@@ -225,6 +230,7 @@ def test_gray_batch_matches_streaming():
         assert torch.equal(vr.decode_batch([0, 1, 2]), expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_gray_rejects_nvdec():
     with pytest.raises(ValueError):
         VideoReader(VIDEO_PATH, color_format="gray", decode_accelerator="nvdec")

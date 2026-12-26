@@ -27,20 +27,11 @@ namespace simd
  *    0rgb/0bgr, gbrp, gbrap). swscale's unscaled wrappers copy or shuffle
  *    bytes there, so the kernel is a copy or a shuffle; padding and alpha
  *    bytes come out 255 as swscale writes them.
- *  - planar RGB of 9 to 14 bits (gbrp9le .. gbrp14le: r210, r10k, avrp, dpx
- *    10/12-bit, dnxhr_444, ...). swscale has no unscaled path for those and
- *    runs its full scaler, which goes through its internal limited-range
- *    BT.601 YUV and back: the output is NOT a bit expansion of the input
- *    (an 8-bit grey 0 can come out as 0 or 1 depending on the other
- *    channels). The pass is pointwise (identity filters, no dither), so the
- *    kernel reproduces it per pixel: rgb24ToY/rgb24ToUV, the identity
- *    hscale doubling, then yuv2gbrp_full_X with the yuv2rgb coefficients
- *    ff_yuv2rgb_c_init_tables derives for SWS_CS_DEFAULT, limited range.
- *  - 16-bit and float RGB (gbrp16le, rgb48le/bgr48le, rgba64le/bgra64le,
- *    gbrpf32le: dpx 16-bit, exr, hdr, pfm, phm, ...): the same round trip
- *    with swscale's 19-bit intermediates (hscale16to19), ending in
- *    yuv2gbrp16_full_X / yuv2gbrpf32_full_X or, for the packed layouts,
- *    yuv2rgba64_full_1 (one-tap vertical filters, uvalpha 0).
+ *  - deeper RGB (gbrp9le .. gbrp16le, gbrpf32le, rgb48le: r210, r10k, avrp,
+ *    dpx, dnxhr_444, exr, pfm, ...). Handed rgb24, swscale goes there through
+ *    limited-range YUV and loses the full white, so RGBToAutoConverter hands
+ *    it the frame widened to rgb48 (value * 257), which it only shifts down.
+ *    The kernel does both steps in one; float is value / 255.
  *
  * Mirrors FFmpeg 9.0.2 (libswscale 10.1.102) on x86-64. The exhaustive suite
  * (all 2^24 colours, every geometry class) proves it and has to be re-run
@@ -73,17 +64,9 @@ enum class RgbKind
     Copy,        // rgb24 -> rgb24
     Packed,      // rgb24 -> 3/4-byte packed order (filler 255)
     Planar8,     // rgb24 -> gbrp / gbrap
-    PlanarDeep,  // rgb24 -> gbrp9..14 through swscale's YUV round trip
-    Deep16,      // rgb24 -> 16-bit / float RGB through the same round trip
-};
-
-// Deep16 destination layouts.
-enum class Deep16Out
-{
-    Planar,      // gbrp16le
-    PlanarFloat, // gbrpf32le (value / 65535 as float)
-    Packed3,     // rgb48le / bgr48le
-    Packed4,     // rgba64le / bgra64le (alpha 0xFFFF)
+    PlanarDeep,  // rgb24 -> gbrp9..16
+    PlanarFloat, // rgb24 -> gbrpf32le
+    Wide,        // rgb24 -> rgb48le
 };
 
 struct RgbToRgbPlan
@@ -100,15 +83,7 @@ struct RgbToRgbPlan
     int8_t order[4] = {0, 1, 2, -1};
     bool alphaPlane = false;  // gbrap: a fourth plane of 255
 
-    // PlanarDeep: output depth, yuv2gbrp's shift (22 + 8 - depth) and the
-    // coefficients (rgb2yuv: RGB2YUV_SHIFT 15; yuv2rgb: 13-bit, as
-    // SwsInternal holds them).
-    Deep16Out deepOut = Deep16Out::Planar;
-    bool swapRB = false; // bgr48le / bgra64le
-    int depth = 8;
-    int sh = 22;
-    int32_t ry = 0, gy = 0, by = 0, ru = 0, gu = 0, bu = 0, rv = 0, gv = 0, bv = 0;
-    int32_t yOffset = 0, yCoeff = 0, v2r = 0, v2g = 0, u2g = 0, u2b = 0;
+    int depth = 8; // PlanarDeep: bits of a sample
 
     RgbToRgbFn fn = nullptr;
 };

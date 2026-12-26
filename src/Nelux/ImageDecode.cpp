@@ -134,7 +134,7 @@ std::optional<nelux::Tensor> decodeImageCPU(const std::optional<std::string>& en
     codec->time_base = stream->time_base;
     codec->pkt_timebase = stream->time_base;
     codec->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
-    codec->get_format = preferSoftwareFormat;
+    configureSoftwareDecoder(codec.get(), channels);
     if (avcodec_open2(codec.get(), decoder, nullptr) < 0) return std::nullopt;
 
     Frame frame;
@@ -159,16 +159,14 @@ std::optional<nelux::Tensor> decodeImageCPU(const std::optional<std::string>& en
     if (!desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) || (picture->flags & AV_FRAME_FLAG_CORRUPT) ||
         picture->decode_error_flags || picture->width <= 0 || picture->height <= 0)
         return std::nullopt;
-    // The reader's dtype follows the stream's first-component depth.
-    const int depth = force8Bit ? 8 : desc->comp[0].depth;
-    nelux::ScalarType dtype;
-    if (depth == 8) dtype = nelux::kUInt8;
-    else if (depth == 10 || depth == 12 || depth == 16) dtype = nelux::kUInt16;
-    else return std::nullopt;
+    // The converter's output depth and the reader's dtype follow the same rule.
+    const bool eightBit =
+        force8Bit || conversion::cpu::pixelFormatBitDepth(static_cast<AVPixelFormat>(picture->format)) <= 8;
+    const nelux::ScalarType dtype = eightBit ? nelux::kUInt8 : nelux::kUInt16;
 
     conversion::cpu::AutoToRGBConverter converter;
-    converter.setForce8Bit(force8Bit);
     converter.setOutputChannels(channels);
+    converter.setFixedOutput(picture->width, picture->height, eightBit);
     const int64_t elements = static_cast<int64_t>(picture->height) * picture->width * channels;
     // swscale's SIMD tail may write past the final visible row.
     auto storage = nelux::empty({elements + 128}, nelux::TensorOptions().dtype(dtype));

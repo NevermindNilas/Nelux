@@ -3,11 +3,9 @@
 When the encoder does not resize, rgb24 into another RGB layout (bgra for
 bmp, gbrp10le for r210/dpx, gbrpf32le for exr, rgb48le for 16-bit dpx, ...)
 runs a byte-exact AVX2 kernel instead of sws_scale
-(include/Nelux/conversion/cpu/RgbToRgbAvx2.hpp). For 9 to 16-bit and float
-destinations swscale goes through its internal YUV and back, so the output is
-not a bit expansion of the input; the kernel reproduces that round trip. Each
-case runs the real converter twice through a test hook, once allowed to use
-the kernel and once held on sws_scale, and compares every visible byte.
+(include/Nelux/conversion/cpu/RgbToRgbAvx2.hpp). Each case runs the real
+converter twice through a test hook, once allowed to use the kernel and once
+held on sws_scale, and compares every visible byte.
 
 On an AVX2 x86-64 CPU every supported case must also report that the kernel
 ran. If that fails after an FFmpeg pin bump, the kernels are deliberately off
@@ -21,6 +19,7 @@ import platform
 import random
 import zlib
 
+import numpy as np
 import pytest
 import torch
 
@@ -31,7 +30,7 @@ DESTINATIONS = [
     "rgb24", "bgr24", "rgba", "bgra", "argb", "abgr", "rgb0", "bgr0", "0rgb", "0bgr",
     "gbrp", "gbrap",
     "gbrp9le", "gbrp10le", "gbrp12le", "gbrp14le",
-    "gbrp16le", "gbrpf32le", "rgb48le", "bgr48le", "rgba64le", "bgra64le",
+    "gbrp16le", "gbrpf32le", "rgb48le",
 ]
 
 # (width, height, align): tiny, odd, below and past every vector width.
@@ -48,8 +47,7 @@ def _kernel_expected() -> bool:
 
 def _source(w: int, h: int, seed: int) -> bytes:
     buf = bytearray(random.Random(seed).randbytes(w * h * 3))
-    # Saturated and grey stripes: the round trip's clipping and its
-    # channel-dependent rounding.
+    # Black, white and gray stripes in the noise.
     row = w * 3
     for y in range(0, h, 3):
         fill = (0x00, 0xFF, 0x80)[(y // 3) % 3]
@@ -73,17 +71,28 @@ def test_kernel_matches_swscale(dfmt: str) -> None:
         assert out == ref, f"rgb24->{dfmt} {w}x{h} differs"
 
 
-@pytest.mark.skipif(not _kernel_expected(), reason="needs an AVX2 x86-64 CPU")
-def test_every_8bit_colour() -> None:
-    # All 2^24 colours as one 4096x4096 frame, through the deep round trips.
-    v = torch.arange(1 << 24, dtype=torch.int32)
-    rgb = torch.stack([(v >> 16) & 255, (v >> 8) & 255, v & 255], dim=1).to(torch.uint8)
-    src = rgb.numpy().tobytes()
-    for dfmt in ("gbrp10le", "gbrp16le", "gbrpf32le"):
-        ref, _ = _convert(src, dfmt, 4096, 4096, False, 64)
-        out, used = _convert(src, dfmt, 4096, 4096, True, 64)
-        assert used
-        assert out == ref, dfmt
+@pytest.mark.parametrize("simd", [True, False])
+@pytest.mark.parametrize("dfmt,dtype,top", [
+    ("gbrp9le", "<u2", 511), ("gbrp10le", "<u2", 1023), ("gbrp12le", "<u2", 4095),
+    ("gbrp14le", "<u2", 16383), ("gbrp16le", "<u2", 65535), ("gbrp16be", ">u2", 65535),
+    ("gbrpf32le", "<f4", 1), ("gbrpf32be", ">f4", 1), ("gbrapf32le", "<f4", 1),
+    ("rgb48le", "<u2", 65535), ("rgba64le", "<u2", 65535)])
+def test_deeper_rgb_spans_the_whole_range(dfmt: str, dtype: str, top: int, simd: bool) -> None:
+    """Every 8-bit level is that part of the deeper format's full scale:
+    libswscale alone takes rgb24 there through limited-range YUV, white as
+    1020 of 1023."""
+    levels = np.arange(256, dtype=np.uint8)
+    rgb = np.stack([levels, levels[::-1], np.roll(levels, 7)], 1)
+    out, _ = _convert(rgb.tobytes(), dfmt, 256, 1, simd, 32)
+    got = np.frombuffer(out, dtype).astype(float)
+    if dfmt.startswith("gbr"):
+        got = got.reshape(-1, 256)[[2, 0, 1]].T
+    else:
+        got = got.reshape(256, -1)[:, :3]
+    want = rgb.astype(float) * 257 / 65535 * top
+    assert np.abs(got - want).max() <= (1 if top > 1 else 1e-6)
+    assert np.array_equal(got[rgb == 255], np.full(3, float(top)))
+    assert not got[rgb == 0].any()
 
 
 @pytest.mark.parametrize("dfmt", ["gbrap16le", "x2rgb10le", "rgb555le", "gray", "bgr8"])

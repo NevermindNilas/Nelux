@@ -62,6 +62,19 @@ def _crop(image, region):
     return image[top:top + height, left:left + width].clone()
 
 
+def _decode_jpeg_on_cpu(source, region):
+    """RGB uint8, without EXIF orientation: what the CUDA decoder returns."""
+    image = _nelux._decode_image_cpu(source, "input.bin", 3, True)
+    if image is None:  # An EXIF orientation, for one, needs the reader.
+        from . import VideoReader
+        with VideoReader(source, num_threads=1, convert_workers=0, force_8bit=True,
+                         apply_rotation=False) as reader:
+            image = reader.read_frame()
+        if image is None:
+            raise ValueError("Source contains no image")
+    return _crop(image, region)
+
+
 def decode_images(sources, *, device="cpu", dimension_order="HWC", color_format="rgb",
                   force_8bit=False, region=None) -> list[torch.Tensor]:
     """Decode first images into owned tensors; CUDA accepts RGB JPEG batches.
@@ -69,7 +82,8 @@ def decode_images(sources, *, device="cpu", dimension_order="HWC", color_format=
     ``region`` is (left, top, width, height) in pixels, applied to every source,
     or a list with one such tuple (or None for the whole image) per source. A
     CUDA JPEG decodes only that region; on the CPU the image is decoded whole
-    and the region copied out.
+    and the region copied out. JPEGs whose colours nvJPEG cannot decode (RGB or
+    limited-range samples, 4:4:1 subsampling) are decoded on the CPU and uploaded.
     """
     if dimension_order not in ("HWC", "CHW"):
         raise ValueError("dimension_order must be 'HWC' or 'CHW'")
@@ -84,8 +98,13 @@ def decode_images(sources, *, device="cpu", dimension_order="HWC", color_format=
         if color_format != "rgb":
             raise ValueError("CUDA JPEG output supports color_format='rgb'")
         index = torch.cuda.current_device() if target.index is None else target.index
-        images = _nelux._decode_jpegs_cuda([read_encoded_source(s) for s in sources], regions, index,
-                                           _image_cache())
+        encoded = [read_encoded_source(s) for s in sources]
+        images = _nelux._decode_jpegs_cuda(encoded, regions, index, _image_cache())
+        # None marks a JPEG whose colours nvJPEG cannot decode (RGB or limited-range
+        # samples, 4:4:1): decode it on the CPU and upload it.
+        images = [_decode_jpeg_on_cpu(source, crop).to(torch.device("cuda", index))
+                  if image is None else image
+                  for image, source, crop in zip(images, encoded, regions)]
         return [image.permute(2, 0, 1) for image in images] if dimension_order == "CHW" else images
     if target.type != "cpu":
         raise ValueError("device must be CPU or CUDA")
@@ -127,8 +146,9 @@ def encode_image(image: torch.Tensor, output_path=None, *, format="png", quality
                  dimension_order="HWC", subsampling="444") -> torch.Tensor | None:
     """Encode PNG or JPEG; None returns encoded bytes.
 
-    CPU JPEG uses libjpeg-turbo, CUDA RGB JPEG uses nvJPEG. ``subsampling`` is
-    the JPEG chroma subsampling, "444", "422" or "420"; grayscale ignores it.
+    CPU JPEG uses libjpeg-turbo, CUDA RGB JPEG uses nvJPEG; a grayscale CUDA
+    tensor is copied to the CPU. ``subsampling`` is the JPEG chroma subsampling,
+    "444", "422" or "420"; grayscale ignores it.
     """
     if dimension_order == "CHW" and image.ndim == 3:
         image = image.permute(1, 2, 0)
@@ -149,10 +169,10 @@ def encode_image(image: torch.Tensor, output_path=None, *, format="png", quality
             raise ValueError("JPEG cannot preserve alpha; supply RGB or grayscale pixels")
         if subsampling not in ("444", "422", "420"):
             raise ValueError("subsampling must be '444', '422', or '420'")
-        if image.is_cuda:
+        if image.is_cuda and channels == 3:
             encoded = _nelux._encode_jpeg_cuda(image, quality, int(subsampling), _image_cache())
         else:
-            encoded = _nelux._encode_jpeg_cpu(image, quality, int(subsampling))
+            encoded = _nelux._encode_jpeg_cpu(image.cpu(), quality, int(subsampling))
         if output_path is None:
             return encoded
         write_encoded(output_path, encoded)

@@ -1,4 +1,5 @@
 #include "Encoder.hpp"
+#include "SourceSideData.hpp"
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -297,6 +298,230 @@ bool codecTakesRange(const AVCodecContext* ctx, const AVCodec* codec,
     (void)ctx;
     return true;
 #endif
+}
+
+// The formats NVENC may be fed in place of `asked`, which it does not take:
+// best first, NV12 last. 4:4:4 only for YUV 4:4:4, since many players cannot
+// decode it: 8-bit 4:2:2 and RGB go to NV12; h264_nvenc stays at 8 bits,
+// since few GPUs code 10-bit H.264; AV1 has no 4:4:4 mode.
+std::vector<AVPixelFormat> nvencStandIns(AVBufferRef* device, const AVCodec* codec,
+                                         AVPixelFormat asked)
+{
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(asked);
+    const bool colour = desc && desc->nb_components >= 3;
+    const bool fullChroma = colour && !(desc->flags & AV_PIX_FMT_FLAG_RGB) &&
+                            !desc->log2_chroma_w && !desc->log2_chroma_h &&
+                            codec->id != AV_CODEC_ID_AV1;
+    const bool deep = desc && desc->comp[0].depth > 8 && codec->id != AV_CODEC_ID_H264;
+    std::vector<AVPixelFormat> picks;
+    if (fullChroma)
+        picks.push_back(deep ? AV_PIX_FMT_YUV444P10MSBLE : AV_PIX_FMT_YUV444P);
+    if (deep)
+        picks.push_back(AV_PIX_FMT_P010LE);
+    std::erase_if(picks, [&](AVPixelFormat f) { return !nvencTakesSwFormat(device, codec, f); });
+    picks.push_back(AV_PIX_FMT_NV12);
+    return picks;
+}
+
+// Does the codec take premultiplied alpha and not straight alpha (exr)?
+bool takesOnlyPremultiplied(const AVCodec* codec)
+{
+#if LIBAVCODEC_VERSION_MAJOR >= 63
+    const void* configs = nullptr;
+    if (!getSupportedConfig(nullptr, codec, AV_CODEC_CONFIG_ALPHA_MODE, &configs) || !configs)
+        return false;
+    bool premultiplied = false;
+    for (auto* m = static_cast<const AVAlphaMode*>(configs); *m != AVALPHA_MODE_UNSPECIFIED; ++m)
+    {
+        if (*m == AVALPHA_MODE_STRAIGHT)
+            return false;
+        premultiplied = premultiplied || *m == AVALPHA_MODE_PREMULTIPLIED;
+    }
+    return premultiplied;
+#else
+    (void)codec;
+    return false;
+#endif
+}
+
+// --- What a finished file says about its matrix and range ------------------
+// Measured with every encoder and muxer of this build: a frame encoded with
+// each tag, then the tags of the frame FFmpeg's decoder gives back.
+
+// Decoders of these codecs report one matrix whatever the file was tagged
+// with, so any other one shifts the colours.
+AVColorSpace forcedMatrix(AVCodecID id)
+{
+    switch (id)
+    {
+    case AV_CODEC_ID_MJPEG:
+    case AV_CODEC_ID_LJPEG:
+    case AV_CODEC_ID_AMV:
+    case AV_CODEC_ID_SPEEDHQ:
+    case AV_CODEC_ID_VP8:
+    case AV_CODEC_ID_WEBP:
+        return AVCOL_SPC_BT470BG;
+    case AV_CODEC_ID_DNXHD:
+        return AVCOL_SPC_BT709;
+    default:
+        return AVCOL_SPC_UNSPECIFIED;
+    }
+}
+
+bool namedIn(const char* name, std::initializer_list<const char*> names)
+{
+    return name && std::any_of(names.begin(), names.end(),
+                               [&](const char* n) { return std::strcmp(name, n) == 0; });
+}
+
+// These two write only some matrices into the frame header; the rest come
+// back as GBR. (prores_ks writes them all.)
+bool isPlainProres(const AVCodec* codec)
+{
+    return namedIn(codec->name, {"prores", "prores_aw"});
+}
+
+// FCC's weights (0.30, 0.11 for 0.299, 0.114) are within 1/255 of BT.601's.
+bool is601(AVColorSpace m)
+{
+    return m == AVCOL_SPC_BT470BG || m == AVCOL_SPC_SMPTE170M || m == AVCOL_SPC_FCC;
+}
+
+// Does a reader of this codec in this muxer get matrix `m` back? Without a
+// tag it assumes BT.601.
+bool matrixReachesReader(const AVCodec* codec, const char* muxer, AVColorSpace m)
+{
+    if (const AVColorSpace forced = forcedMatrix(codec->id); forced != AVCOL_SPC_UNSPECIFIED)
+        return m == forced || (is601(m) && is601(forced));
+    switch (codec->id)
+    {
+    // In the bitstream.
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+    case AV_CODEC_ID_VVC:
+    case AV_CODEC_ID_AV1:
+    case AV_CODEC_ID_MPEG2VIDEO:
+    case AV_CODEC_ID_VP9:
+        return true;
+    case AV_CODEC_ID_PRORES:
+        return !isPlainProres(codec) || (m != AVCOL_SPC_FCC && m != AVCOL_SPC_SMPTE240M);
+    case AV_CODEC_ID_DIRAC: // vc2: a preset number, BT.709 for any other matrix
+        return m == AVCOL_SPC_BT709 || (is601(m) && m != AVCOL_SPC_FCC);
+    case AV_CODEC_ID_UTVIDEO: // the fourcc: BT.601 for any other matrix
+        return m == AVCOL_SPC_BT709 || is601(m);
+    default:
+        break;
+    }
+    // Only the container is left. (Its mp4 relatives, m4v, 3gp and ismv,
+    // write no colour box.)
+    return namedIn(muxer, {"matroska", "webm", "mp4", "mov", "mxf"}) || is601(m);
+}
+
+// Does a reader of this codec in this muxer learn that the samples are full
+// range? Without a tag it assumes limited.
+bool fullRangeReachesReader(const AVCodec* codec, const char* muxer, AVPixelFormat fmt)
+{
+    switch (codec->id)
+    {
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+    case AV_CODEC_ID_VVC:
+    case AV_CODEC_ID_AV1:
+    case AV_CODEC_ID_VP9:
+    // Always read as full range.
+    case AV_CODEC_ID_MJPEG:
+    case AV_CODEC_ID_LJPEG:
+    case AV_CODEC_ID_AMV:
+    case AV_CODEC_ID_ROQ:
+        return true;
+    case AV_CODEC_ID_DIRAC: // its presets have full range at 8 bits only
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+        return desc && desc->comp[0].depth == 8;
+    }
+    // Always read as limited range.
+    case AV_CODEC_ID_MPEG1VIDEO:
+    case AV_CODEC_ID_MPEG2VIDEO:
+    case AV_CODEC_ID_VP8:
+    case AV_CODEC_ID_WEBP:
+    case AV_CODEC_ID_PRORES:
+    case AV_CODEC_ID_MAGICYUV:
+    case AV_CODEC_ID_PGMYUV:
+        return false;
+    case AV_CODEC_ID_DNXHD:
+        if (namedIn(muxer, {"mov"}))
+            return true;
+        break;
+    default:
+        break;
+    }
+    // mov's colour box has no range, mp4's has.
+    return namedIn(muxer, {"matroska", "webm", "mp4", "mxf", "yuv4mpegpipe"});
+}
+
+// Would a file of RGB samples hold a YUV matrix it is tagged with? (x265,
+// libvpx and libaom write the RGB one into the bitstream by themselves.)
+bool rgbFileHoldsMatrix(const AVCodec* codec, const char* muxer)
+{
+    return codec->id == AV_CODEC_ID_H264 ||
+           namedIn(muxer, {"matroska", "webm", "mp4", "mov", "mxf", "avif"});
+}
+
+// And a limited range?
+bool rgbFileHoldsRange(const AVCodec* codec, const char* muxer)
+{
+    switch (codec->id)
+    {
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+        return true;
+    case AV_CODEC_ID_DNXHD: // Avid's own atom in a mov
+        if (namedIn(muxer, {"mov"}))
+            return true;
+        break;
+    default:
+        break;
+    }
+    return namedIn(muxer, {"matroska", "webm", "mp4", "avif"});
+}
+
+// Gray, gray+alpha and 1-bit mono: always full range, no colour to describe.
+// (A hardware format has no components at all.)
+bool isGrayFormat(const AVPixFmtDescriptor* desc)
+{
+    return desc && desc->nb_components && desc->nb_components < 3 &&
+           !(desc->flags & (AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_RGB));
+}
+
+bool isYuvjFormat(AVPixelFormat fmt)
+{
+    switch (fmt)
+    {
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_YUVJ422P:
+    case AV_PIX_FMT_YUVJ444P:
+    case AV_PIX_FMT_YUVJ440P:
+    case AV_PIX_FMT_YUVJ411P:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The value of a colour option as avcodec_open2 will read it, or nothing when
+// it is absent or not one it takes (the open then reports that).
+std::optional<int> colourOption(const std::map<std::string, std::string>& options,
+                                const char* key)
+{
+    const auto it = options.find(key);
+    if (it == options.end())
+        return std::nullopt;
+    nelux::AVCodecContextPtr scratch(avcodec_alloc_context3(nullptr));
+    int64_t value = 0;
+    if (!scratch || av_opt_set(scratch.get(), key, it->second.c_str(), 0) < 0 ||
+        av_opt_get_int(scratch.get(), key, 0, &value) < 0)
+        return std::nullopt;
+    return static_cast<int>(value);
 }
 
 // Options through which a caller asks for constant quality instead of a bit
@@ -917,8 +1142,31 @@ Encoder::Encoder(const std::string& filename, const EncodingProperties& properti
                  [this](int64_t offset, int whence) { return memory_.seek(offset, whence); }};
     try
     {
-        initialize();
-        openOutputFile();
+        for (;;)
+        {
+            try
+            {
+                initialize();
+                break;
+            }
+            catch (const std::runtime_error& e)
+            {
+                // The stand-in chosen for a format NVENC does not take may
+                // need a mode this GPU lacks (10-bit, 4:4:4).
+                if (nvencFallback_ + 1 >= nvencFallbacks_.size())
+                    throw;
+                NELUX_WARN("{} did not open with {} ({}); trying {}", properties.codec,
+                           av_get_pix_fmt_name(nvencFallbacks_[nvencFallback_]), e.what(),
+                           av_get_pix_fmt_name(nvencFallbacks_[nvencFallback_ + 1]));
+                ++nvencFallback_;
+                hwFailed_ = true; // the context is not kept for another encoder
+                freeCodecAndHardware();
+                hwFailed_ = false;
+                videoStream = nullptr;
+                formatCtx.reset();
+                this->properties = properties;
+            }
+        }
     }
     catch (...)
     {
@@ -927,7 +1175,7 @@ Encoder::Encoder(const std::string& filename, const EncodingProperties& properti
         // failed NVENC open. The codec context's own refs go with its member.
         // The frame-thread count too, or every later huffyuv/ffvhuff/jpeg2000
         // in the process opens a share of the cores beside an encoder that
-        // never existed (an output path that cannot be opened throws here).
+        // never existed.
         if (std::exchange(sharesFrameThreads_, false))
             --openFrameThreadedEncoders;
         av_buffer_unref(&hwFramesCtx);
@@ -1503,6 +1751,7 @@ void Encoder::openOutputFile()
         // avformat_close_input (the context's deleter) must not avio_close
         // it: that would treat `this` as a URLContext. freeSinkContext frees it.
         formatCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
+        outputOpened_ = true;
         return;
     }
     // Ensure the parent directory exists, if needed
@@ -1534,6 +1783,7 @@ void Encoder::openOutputFile()
                                      " (" + errorToString(ret) + ")");
         }
     }
+    outputOpened_ = true;
 
     // NOTE: the container header is written lazily by ensureHeaderWritten()
     // (on the first frame / close), not here. addInputStreams() may register
@@ -2745,6 +2995,306 @@ uintptr_t Encoder::idleHardwareDeviceId()
     return idle.ref ? reinterpret_cast<uintptr_t>(idle.ref->data) : 0;
 }
 
+void Encoder::settleColour(EncodingProperties& props, const AVCodec* codec,
+                           const char* muxer, std::vector<std::string>* refused)
+{
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(props.pixelFormat);
+    if (!codec || !desc)
+        return;
+    const bool gray = isGrayFormat(desc);
+    const bool rgb = !gray && (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
+                                              AV_PIX_FMT_FLAG_XYZ));
+    const bool yuv = !gray && !rgb;
+    auto& options = props.extraOptions;
+    // Tags nelux.transcode took from the source describe the frames: they are
+    // written as they are. What the caller asks for is judged.
+    const auto fromSource = [&](const char* key)
+    { return props.decodedFrames && (!options.count(key) || props.sourceOptions.count(key)); };
+    const bool pinnedMatrix = fromSource("colorspace");
+    const bool pinnedRange = fromSource("color_range");
+    const std::string codecName = codec->name;
+    const std::string format = av_get_pix_fmt_name(props.pixelFormat);
+    const std::string where = codecName + " in " + (muxer ? muxer : "this container");
+    auto refuse = [&](const std::string& message)
+    {
+        if (refused)
+            refused->push_back(message);
+    };
+
+    std::optional<int> given = colourOption(options, "colorspace");
+    AVColorSpace asked = given ? static_cast<AVColorSpace>(*given) : props.colorspace;
+    const bool askedMatrix = given || asked != AVCOL_SPC_UNSPECIFIED;
+    given = colourOption(options, "color_range");
+    AVColorRange range = given ? static_cast<AVColorRange>(*given) : props.colorRange;
+    const bool askedRange = given || range != AVCOL_RANGE_UNSPECIFIED;
+    const auto matrixName = [](AVColorSpace m)
+    {
+        const char* name = av_color_space_name(m);
+        return std::string(name ? name : "?");
+    };
+
+    AVColorPrimaries primaries = yuv ? AVCOL_PRI_BT709 : AVCOL_PRI_UNSPECIFIED;
+    AVColorTransferCharacteristic trc = yuv ? AVCOL_TRC_BT709 : AVCOL_TRC_UNSPECIFIED;
+
+    if (rgb && nvenc::isNvencCodec(codecName))
+    {
+        // NVENC converts RGB surfaces to YUV itself, always BT.601 limited,
+        // and says so in the bitstream whatever the context says.
+        if (!pinnedMatrix || !pinnedRange)
+        {
+            if ((askedMatrix && !pinnedMatrix && !is601(asked) &&
+                 asked != AVCOL_SPC_UNSPECIFIED) ||
+                (askedRange && !pinnedRange && range == AVCOL_RANGE_JPEG))
+                refuse(codecName + " converts " + format +
+                       " frames to BT.601 limited-range YUV itself; the colorspace and "
+                       "color_range options are not used. Pass pixel_format=\"yuv444p\" or "
+                       "\"nv12\" to choose them");
+            options.erase("colorspace");
+            options.erase("color_range");
+            asked = AVCOL_SPC_BT470BG;
+            range = AVCOL_RANGE_MPEG;
+            primaries = AVCOL_PRI_BT709;
+            trc = AVCOL_TRC_BT709;
+        }
+    }
+    else if (rgb)
+    {
+        // The tags the ffmpeg CLI gives RGB. A YUV matrix or limited range
+        // here made browsers crush the blacks of PNG, VP9 and AVIF files, and
+        // for H.264 the matrix alone tells the decoder that the planes are
+        // RGB. Primaries and transfer stay unsaid with them: a PNG otherwise
+        // gets cICP/gAMA/cHRM chunks viewers convert by. Asked for all the
+        // same, they are left out, and only a file that would have held them
+        // is worth a word: a PNG or GIF never does.
+        if (!askedMatrix)
+            asked = AVCOL_SPC_RGB;
+        else if (!pinnedMatrix && asked != AVCOL_SPC_RGB && asked != AVCOL_SPC_UNSPECIFIED)
+        {
+            if (rgbFileHoldsMatrix(codec, muxer))
+                refuse("colorspace=" + matrixName(asked) + " is a YUV matrix, but " + codecName +
+                       " codes " + format + " as RGB; the file is tagged RGB, or readers "
+                       "would show wrong colours");
+            options.erase("colorspace");
+            asked = AVCOL_SPC_RGB;
+        }
+        if (!askedRange)
+            range = AVCOL_RANGE_JPEG;
+        else if (!pinnedRange && range == AVCOL_RANGE_MPEG)
+        {
+            if (rgbFileHoldsRange(codec, muxer))
+                refuse("color_range=tv does not apply to " + format + ", which " + codecName +
+                       " codes as full range; the file is tagged so");
+            options.erase("color_range");
+            range = AVCOL_RANGE_JPEG;
+        }
+    }
+    else if (gray)
+    {
+        if (!askedMatrix)
+            asked = AVCOL_SPC_BT470BG; // the luma weights, see conversionMatrix
+        // Full range always: readers take gray as such whatever the tag says,
+        // and so are the samples written.
+        if (askedRange && range == AVCOL_RANGE_MPEG && !pinnedRange)
+        {
+            refuse("color_range=tv does not apply to " + format +
+                   ", which is written and read as full range");
+            options.erase("color_range");
+            range = AVCOL_RANGE_JPEG;
+        }
+        if (!askedRange || (range == AVCOL_RANGE_UNSPECIFIED && !pinnedRange))
+        {
+            options.erase("color_range");
+            range = AVCOL_RANGE_JPEG;
+        }
+    }
+    else
+    {
+        // The height picks BT.709 or BT.601, as players do for video -- unless
+        // the file cannot say BT.709: its readers (the ffmpeg CLI, nelux)
+        // then decode as BT.601.
+        const int height = props.conversionHeight > 0 ? props.conversionHeight : props.height;
+        const AVColorSpace forced = forcedMatrix(codec->id);
+        if (!askedMatrix)
+        {
+            asked = forced != AVCOL_SPC_UNSPECIFIED ? forced
+                    : height > 576 && matrixReachesReader(codec, muxer, AVCOL_SPC_BT709)
+                        ? AVCOL_SPC_BT709
+                        : AVCOL_SPC_BT470BG;
+        }
+        else if (!pinnedMatrix && asked != AVCOL_SPC_UNSPECIFIED)
+        {
+            switch (asked)
+            {
+            case AVCOL_SPC_BT709:
+            case AVCOL_SPC_FCC:
+            case AVCOL_SPC_BT470BG:
+            case AVCOL_SPC_SMPTE170M:
+            case AVCOL_SPC_SMPTE240M:
+            case AVCOL_SPC_BT2020_NCL:
+                break;
+            default:
+                // (Decoded frames may have that very one, or are refused when
+                // they come to be converted.)
+                if (refused && !props.decodedFrames)
+                    throw std::invalid_argument(
+                        "colorspace=" + matrixName(asked) + " cannot be written as " + format +
+                        ": the RGB conversion has no such matrix. It has bt709, bt470bg, "
+                        "smpte170m, smpte240m, fcc and bt2020nc" +
+                        (asked == AVCOL_SPC_RGB ? " (rgb needs an RGB pixel_format)" : ""));
+                break;
+            }
+            if (!matrixReachesReader(codec, muxer, asked))
+                refuse("colorspace=" + matrixName(asked) + " does not reach the readers of " +
+                       where + ", which decode with another matrix; use colorspace=" +
+                       (forced == AVCOL_SPC_BT709 ? "bt709" : "bt470bg"));
+        }
+        // The same matrix under the code the encoder can write.
+        if (!pinnedMatrix)
+        {
+            AVColorSpace written = asked;
+            if (isPlainProres(codec) && asked == AVCOL_SPC_BT470BG)
+                written = AVCOL_SPC_SMPTE170M;
+            else if (codec->id == AV_CODEC_ID_DIRAC && asked == AVCOL_SPC_SMPTE170M)
+                written = AVCOL_SPC_BT470BG;
+            if (written != asked)
+                options.erase("colorspace");
+            asked = written;
+        }
+
+        const AVPixelFormat requested = props.requestedPixelFormat != AV_PIX_FMT_NONE
+                                            ? props.requestedPixelFormat
+                                            : props.pixelFormat;
+        const bool wantsFull =
+            isYuvjFormat(requested) || isGrayFormat(av_pix_fmt_desc_get(requested));
+        const bool saysFull = fullRangeReachesReader(codec, muxer, props.pixelFormat);
+        if (askedRange)
+        {
+            if (range == AVCOL_RANGE_JPEG && !saysFull && !pinnedRange)
+                refuse("color_range=pc does not reach the readers of " + where +
+                       ", which decode it as limited range: blacks are crushed and whites "
+                       "clipped. Use color_range=tv, or another codec or container");
+        }
+        else if (isYuvjFormat(props.pixelFormat))
+        {
+            range = AVCOL_RANGE_JPEG;
+            if (props.pixelFormatGiven && !saysFull && !pinnedRange)
+                refuse("pixel_format=" + format + " is full range, which does not reach the "
+                       "readers of " + where + ": they decode it as limited range");
+        }
+        else
+            range = wantsFull && (saysFull || pinnedRange) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    }
+
+    if (const auto value = colourOption(options, "color_primaries"))
+        primaries = static_cast<AVColorPrimaries>(*value);
+    else if (props.colorPrimaries != AVCOL_PRI_UNSPECIFIED)
+        primaries = props.colorPrimaries;
+    if (const auto value = colourOption(options, "color_trc"))
+        trc = static_cast<AVColorTransferCharacteristic>(*value);
+    else if (props.colorTrc != AVCOL_TRC_UNSPECIFIED)
+        trc = props.colorTrc;
+
+    props.colorspace = asked;
+    props.colorRange = range;
+    props.colorPrimaries = primaries;
+    props.colorTrc = trc;
+
+    // RGB to gray takes the BT.601 weights at every size, as ffmpeg does and
+    // as the verbatim gray path does. An untagged file is converted as its
+    // readers will decode it.
+    props.conversionMatrix = asked;
+    if (gray)
+        props.conversionMatrix = AVCOL_SPC_BT470BG;
+    else if (yuv && asked == AVCOL_SPC_UNSPECIFIED)
+        props.conversionMatrix = codec->id == AV_CODEC_ID_DNXHD ||
+                                         codec->id == AV_CODEC_ID_DIRAC
+                                     ? AVCOL_SPC_BT709
+                                     : AVCOL_SPC_BT470BG;
+}
+
+void Encoder::applyColour(const AVCodec* codec)
+{
+    colourWarnings_.clear();
+    settleColour(properties, codec, formatCtx->oformat->name, &colourWarnings_);
+    videoCodecCtx->colorspace = properties.colorspace;
+    videoCodecCtx->color_range = properties.colorRange;
+    videoCodecCtx->color_primaries = properties.colorPrimaries;
+    videoCodecCtx->color_trc = properties.colorTrc;
+}
+
+namespace
+{
+// Can `ofmt` say that its rawvideo is in this pixel format? The avi, mov and
+// nut muxers write any other one too, and it reads back as a format they do
+// have: swapped colours or noise.
+bool rawVideoFits(const AVOutputFormat* ofmt, AVPixelFormat fmt)
+{
+    if (!ofmt || namedIn(ofmt->name, {"mpegts"})) // no code for raw video at all
+        return false;
+    if (!ofmt->codec_tag)
+        return true; // no table: a raw stream, or a muxer that checks itself
+    const unsigned tag = avcodec_pix_fmt_to_codec_tag(fmt);
+    if (tag && av_codec_get_id(ofmt->codec_tag, tag) == AV_CODEC_ID_RAWVIDEO)
+        return true;
+    // Known to these two by their bit depth.
+    if (std::strcmp(ofmt->name, "avi") == 0)
+        switch (fmt)
+        {
+        case AV_PIX_FMT_BGR24:
+        case AV_PIX_FMT_BGRA:
+        case AV_PIX_FMT_RGB555LE:
+        case AV_PIX_FMT_PAL8:
+        case AV_PIX_FMT_MONOWHITE:
+        case AV_PIX_FMT_MONOBLACK:
+            return true;
+        default:
+            return false;
+        }
+    if (std::strcmp(ofmt->name, "mov") == 0)
+        switch (fmt)
+        {
+        case AV_PIX_FMT_YUYV422:
+        case AV_PIX_FMT_UYVY422:
+        case AV_PIX_FMT_ARGB:
+        case AV_PIX_FMT_RGB24:
+        case AV_PIX_FMT_BGR24:
+        case AV_PIX_FMT_RGB48BE:
+        case AV_PIX_FMT_RGB565LE:
+        case AV_PIX_FMT_RGB565BE:
+        case AV_PIX_FMT_RGB555LE:
+        case AV_PIX_FMT_RGB555BE:
+        case AV_PIX_FMT_GRAY8:
+        case AV_PIX_FMT_GRAY16BE:
+        case AV_PIX_FMT_PAL8:
+        case AV_PIX_FMT_MONOWHITE:
+        case AV_PIX_FMT_MONOBLACK:
+            return true;
+        default:
+            return false;
+        }
+    return false;
+}
+} // namespace
+
+void Encoder::checkRawVideoTag() const
+{
+    if (videoCodecCtx->codec_id != AV_CODEC_ID_RAWVIDEO ||
+        rawVideoFits(formatCtx->oformat, properties.pixelFormat))
+        return;
+    std::string takes;
+    for (const char* ext : {".mkv", ".nut", ".avi", ".mov"})
+        if (rawVideoFits(av_guess_format(nullptr, ext, nullptr), properties.pixelFormat))
+            takes += (takes.empty() ? "" : ", ") + std::string(ext);
+    throw std::runtime_error(
+        std::string("A '") + formatCtx->oformat->name + "' file cannot hold rawvideo in " +
+        av_get_pix_fmt_name(properties.pixelFormat) +
+        ": it has no code for that pixel format, and the file would read back as another "
+        "one. " +
+        (takes.empty() ? "Use another pixel_format, such as yuv420p or bgra, or a lossless "
+                         "codec (ffv1, png)."
+                       : "Use one of these extensions instead: " + takes + "."));
+}
+
 void Encoder::initVideoStream()
 {
     videoStream = avformat_new_stream(formatCtx.get(), nullptr);
@@ -2807,25 +3357,20 @@ void Encoder::initVideoStream()
             }
             else
             {
-                // NVENC has no monochrome mode. Grayscale formats
-                // (gray, gray16le, ...) fall back to NV12; use a software
-                // encoder (libx264/libx265) for native grayscale encode.
-                const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(requestedFormat);
-                const bool isGray = desc && desc->nb_components == 1;
-                if (isGray)
-                {
-                    NELUX_WARN("NVENC does not support grayscale pixel format {}; "
-                               "falling back to NV12. Use a software encoder "
-                               "(e.g. libx264) for native grayscale encoding.",
-                               av_get_pix_fmt_name(requestedFormat));
-                }
-                else
-                {
-                    NELUX_WARN("Pixel format {} not directly supported for NVENC, using NV12",
-                               av_get_pix_fmt_name(requestedFormat));
-                }
-                properties.pixelFormat = AV_PIX_FMT_NV12;
-                hwSwFormat = AV_PIX_FMT_NV12;
+                // NVENC has no monochrome mode and takes neither planar 10-bit
+                // YUV nor planar RGB as CUDA frames. The closest it does take
+                // keeps the depth and, for a format without chroma
+                // subsampling, the full chroma resolution.
+                // (nelux.transcode names its own format; its fallback is NV12.)
+                if (nvencFallbacks_.empty())
+                    nvencFallbacks_ = properties.decodedFrames
+                                          ? std::vector{AV_PIX_FMT_NV12}
+                                          : nvencStandIns(hwDeviceCtx, codec, requestedFormat);
+                hwSwFormat = nvencFallbacks_[nvencFallback_];
+                NELUX_WARN("{} does not take pixel format {}; using {}", properties.codec,
+                           av_get_pix_fmt_name(requestedFormat),
+                           av_get_pix_fmt_name(hwSwFormat));
+                properties.pixelFormat = hwSwFormat;
             }
 
             // Set up hardware frames context
@@ -2877,6 +3422,8 @@ void Encoder::initVideoStream()
         videoCodecCtx->bit_rate = properties.bitRate;
     else if (properties.bitRate == 0)
         ;
+    else if (videoCodecCtx->codec_id == AV_CODEC_ID_DIRAC)
+        ; // vc2 barely compresses: at 4 Mb/s a 720p picture came out flat grey
     else if (!hasQualityTarget(codec, properties.extraOptions) ||
              videoCodecCtx->codec_id == AV_CODEC_ID_VP8)
         videoCodecCtx->bit_rate = 4000000;
@@ -2949,18 +3496,12 @@ void Encoder::initVideoStream()
         videoCodecCtx->max_b_frames = maxB;
     }
 
-    // Tag color metadata so decoders apply the matching inverse matrix.
-    // Without this, players default to BT.709 for HD content regardless of
-    // what matrix we used during encode -> wrong colors on the round trip.
-    videoCodecCtx->colorspace = properties.colorspace;
-    videoCodecCtx->color_range = properties.colorRange;
-    videoCodecCtx->color_primaries = properties.colorPrimaries;
-    videoCodecCtx->color_trc = properties.colorTrc;
     // When using hardware frames (NVENC), pix_fmt must be the hardware format (CUDA)
     // The sw_format (NV12) is defined in the hw_frames_ctx
     if (videoCodecCtx->hw_frames_ctx)
     {
         videoCodecCtx->pix_fmt = AV_PIX_FMT_CUDA;
+        applyColour(codec);
 
         // Match the NVDEC fix: keep FFmpeg-managed threading out of the NVENC
         // hardware path and let the NVIDIA stack own its internal scheduling.
@@ -3131,6 +3672,13 @@ void Encoder::initVideoStream()
             }
         }
 
+        // mov has no code for raw yuv420p, the default: raw RGB there.
+        if (codec->id == AV_CODEC_ID_RAWVIDEO && !properties.pixelFormatGiven &&
+            !properties.decodedFrames &&
+            !rawVideoFits(formatCtx->oformat, properties.pixelFormat) &&
+            rawVideoFits(formatCtx->oformat, AV_PIX_FMT_RGB24))
+            properties.pixelFormat = AV_PIX_FMT_RGB24;
+
         // Hardware-only encoders (h264_vulkan, prores_ks_vulkan, h264_d3d12va,
         // ...) list nothing but their surface format, and prores_ks_vulkan
         // crashed inside avcodec_open2 when handed one without a frames
@@ -3151,9 +3699,11 @@ void Encoder::initVideoStream()
         }
 
         videoCodecCtx->pix_fmt = properties.pixelFormat;
+        checkRawVideoTag();
+        applyColour(codec);
 
-        // The range was inferred from the pixel format before the codec was
-        // known, so the yuv420p default arrived as limited range -- which
+        // The range follows the pixel format, so the yuv420p default is
+        // limited range -- which
         // mjpeg (full range only) and ljpeg (see codecTakesRange) refuse to
         // open with, .jpg stills included. Switch to full range as ffmpeg's
         // format negotiation does. A caller who set the range, or relaxed
@@ -3476,6 +4026,18 @@ void Encoder::initVideoStream()
         videoCodecCtx->get_encode_buffer = getEncodeBuffer;
     }
 
+    if (!properties.sourceSideData.empty())
+    {
+        const int applied =
+            applySourceSideData(properties.sourceSideData, videoCodecCtx.get(), opts);
+        if (applied < 0)
+        {
+            av_dict_free(&opts);
+            throw std::invalid_argument("The source's HDR metadata could not be set (" +
+                                        errorToString(applied) + ")");
+        }
+    }
+
     // Before this context opens: the parallel contexts copy its settings, and
     // opening would let the codec's init rewrite some of them.
     initFrameParallel(codec, opts);
@@ -3556,6 +4118,12 @@ void Encoder::initVideoStream()
     videoStream->time_base = videoCodecCtx->time_base;
     videoStream->avg_frame_rate = properties.frameRate;
     videoStream->r_frame_rate = properties.frameRate;
+
+    if (!properties.decodedFrames && takesOnlyPremultiplied(codec))
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(properties.pixelFormat);
+        premultipliedAlpha_ = desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    }
 
     // Publish the colour description the codec context ACTUALLY opened with.
     // properties.* is the pre-open request; extraOptions are applied last into
@@ -4203,7 +4771,8 @@ void Encoder::initSegments(const AVCodec* codec, const AVDictionary* opts)
     if (frameBytes <= 0)
         return;
     AVCodecContextPtr settings(avcodec_alloc_context3(codec));
-    if (!settings || av_opt_copy(settings.get(), videoCodecCtx.get()) < 0)
+    if (!settings || av_opt_copy(settings.get(), videoCodecCtx.get()) < 0 ||
+        copySourceSideData(settings.get(), videoCodecCtx.get()) < 0)
         return;
     // libavcodec reads the two that matter here ("2M", "2*30"); a value it
     // cannot read is for avcodec_open2 to report.
@@ -4264,6 +4833,8 @@ int Encoder::openSegmentContext(AVCodecContextPtr& out) const
     AVCodecContextPtr ctx(avcodec_alloc_context3(segmentCodec_));
     AVDictionary* opts = nullptr;
     int ret = ctx ? av_opt_copy(ctx.get(), videoCodecCtx.get()) : AVERROR(ENOMEM);
+    if (ret >= 0)
+        ret = copySourceSideData(ctx.get(), videoCodecCtx.get());
     if (ret >= 0)
         ret = av_dict_copy(&opts, segmentOpts_.get(), 0);
     if (ret >= 0)
@@ -4641,21 +5212,14 @@ void Encoder::writePacket()
     }
 }
 
-void Encoder::abandon()
-{
-    abandoned_ = true;
-    close();
-}
-
 void Encoder::close()
 {
     if (!formatCtx)
         return;
 
-    // An abandoned encoder that never wrote its header writes nothing at
-    // all: no header, no flushed packets, no trailer. Its destination (a
-    // caller's stream above all) is left exactly as it was handed in.
-    const bool discard = abandoned_ && !headerWritten;
+    // No destination, no header, no flushed packets, no trailer: the
+    // constructor's caller gave this encoder up.
+    const bool discard = !outputOpened_;
 
     // Write the header even if no frame was ever encoded, so the trailer and
     // any copied streams still produce a valid container.

@@ -7,7 +7,7 @@
  * - NV12 (8-bit 4:2:0), P016 (10-bit 4:2:0)
  * - NV16 (8-bit 4:2:2), P216 (10-bit 4:2:2)
  * - YUV444 (8-bit 4:4:4), YUV444P16 (16-bit 4:4:4)
- * - Multiple color standards: BT.601, BT.709, BT.2020, FCC, SMPTE240M
+ * - Multiple color standards: BT.601, BT.709, BT.2020, FCC, SMPTE240M, YCgCo, GBR
  * - Limited range (16-235) and full range (0-255) support
  * - Packed RGB24 and planar RGBP output formats
  * 
@@ -29,14 +29,17 @@ namespace nelux::backends::cuda
 // Values match FFmpeg's AVCOL_SPC_* where applicable
 //------------------------------------------------------------------------------
 enum ColorSpaceStandard {
+    ColorSpaceStandard_GBR = 0,         // No matrix: the planes are G, B, R (always full range)
     ColorSpaceStandard_BT709 = 1,       // HD content (most common)
-    ColorSpaceStandard_Unspecified = 2, // Will default to BT.709
+    ColorSpaceStandard_Unspecified = 2, // BT.601, as FFmpeg and the CPU path read it
     ColorSpaceStandard_FCC = 4,         // FCC Title 47 (legacy NTSC)
     ColorSpaceStandard_BT470BG = 5,     // BT.470 System B/G (PAL)
     ColorSpaceStandard_BT601 = 6,       // SD content (NTSC/PAL)
     ColorSpaceStandard_SMPTE240M = 7,   // Early HDTV (1988-1998)
+    ColorSpaceStandard_YCgCo = 8,       // Cg in the Cb plane, Co in the Cr plane
     ColorSpaceStandard_BT2020 = 9,      // HDR/UHD content
-    ColorSpaceStandard_BT2020C = 10     // BT.2020 constant luminance
+    ColorSpaceStandard_BT2020C = 10,    // BT.2020 constant luminance
+    ColorSpaceStandard_Gray = 256       // Not an H.273 code: luma only, chroma ignored
 };
 
 //------------------------------------------------------------------------------
@@ -46,20 +49,6 @@ enum ColorRange {
     ColorRange_Limited = 0,  // Y: 16-235, UV: 16-240 (MPEG/TV range)
     ColorRange_Full = 1      // Y: 0-255, UV: 0-255 (JPEG/PC range)
 };
-
-//------------------------------------------------------------------------------
-// Initialization
-//------------------------------------------------------------------------------
-
-/**
- * @brief Initialize color space conversion matrix
- * 
- * @param colorSpace Color space standard (see ColorSpaceStandard enum)
- * @param colorRange Color range (see ColorRange enum)
- * @param stream CUDA stream
- */
-void initColorSpaceMatrix(int colorSpace, int colorRange, cudaStream_t stream);
-void initColorSpaceMatrix(int colorSpace, cudaStream_t stream);
 
 //------------------------------------------------------------------------------
 // NV12 (4:2:0, 8-bit) Functions

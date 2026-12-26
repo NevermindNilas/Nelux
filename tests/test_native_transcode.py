@@ -879,8 +879,8 @@ def _cli_encoder_format(src: Path, codec: str) -> str:
     ("bgr24", "ffvhuff", "mkv", "rgb24"),
     ("yuv420p", "gif", "gif", "bgr8"),
     # the format filter holds the encoder's alpha modes (exr: premultiplied),
-    # which turns a pal8 source into an alpha format; format only (the CLI
-    # then premultiplies, which transcode does not)
+    # which turns a pal8 source into an alpha format; format only here, the
+    # premultiplied samples are test_color_transcode.py's
     ("pal8", "exr", None, "gbrapf32le"),
 ])
 def test_unrotated_source_takes_the_cli_graphs_format(tmp_path, pix, codec, ext, expected):

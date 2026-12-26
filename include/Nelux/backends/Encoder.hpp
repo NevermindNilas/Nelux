@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -171,6 +172,10 @@ class Encoder
         // default: `strict` holds the encoder to a format only when asked
         // for one, so strict png or prores still opens with no format given.
         bool pixelFormatGiven = false;
+        // What was asked for before any fallback, NONE = pixelFormat. A gray
+        // or yuvj* request means full range also where the codec takes
+        // neither.
+        AVPixelFormat requestedPixelFormat = AV_PIX_FMT_NONE;
         // -1 = leave the codec's default (avcodec_alloc_context3 applies the
         // per-encoder defaults table, e.g. libx264 g=-1/bf=-1 -> 250/3).
         int gopSize = -1;
@@ -226,7 +231,22 @@ class Encoder
         // and VP9 (initSegments), and N threads for mjpeg (initMjpegRate).
         int encodeWorkers = 0;
 
-        // Color metadata. UNSPECIFIED = auto (BT.709 for HD, BT.601 for SD).
+        // Frames come decoded with tags of their own (nelux.transcode), not
+        // as RGB. Entries of extraOptions named in sourceOptions are the
+        // source's, not the caller's: its tags are written as they are.
+        bool decodedFrames = false;
+        std::set<std::string> sourceOptions;
+        // The source's HDR metadata, packed (SourceSideData.hpp).
+        std::string sourceSideData;
+
+        // Color metadata. UNSPECIFIED = auto, settled in settleColour once
+        // the pixel format is final.
+        // The HD/SD choice goes by the height the RGB is converted at, which
+        // a filter graph may change afterwards (0 = height).
+        int conversionHeight = 0;
+        // The matrix RGB is converted with: colorspace, or for an untagged
+        // file the one its readers assume. Filled in when the codec opens.
+        AVColorSpace conversionMatrix = AVCOL_SPC_UNSPECIFIED;
         AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
         AVColorRange colorRange = AVCOL_RANGE_UNSPECIFIED;
         AVColorPrimaries colorPrimaries = AVCOL_PRI_UNSPECIFIED;
@@ -309,6 +329,10 @@ class Encoder
     ~Encoder();
 
     void initialize();
+    // Opens the destination; an existing file is truncated here. Left to the
+    // caller, so that whatever else can refuse the settings comes first. An
+    // encoder closed before it writes nothing.
+    void openOutputFile();
     bool encodeFrame(const Frame& frame);
     // As above, for a frame in page-locked memory. Into NVENC on the shared
     // stream its upload reads the frame itself, not a staged copy, and
@@ -321,10 +345,6 @@ class Encoder
     // loss this prevents.
     void stampPacketDuration();
     void close();
-    // Close an encoder that will not be used. Before the first frame nothing
-    // has reached the destination, and this keeps it that way (close() would
-    // write a header and a trailer); after one it is close().
-    void abandon();
     // A memory destination's finished container, after close().
     MemoryOutput takeOutput() { return std::move(memory_); }
 
@@ -362,6 +382,21 @@ class Encoder
     // where its video starts on the source's timeline (transcode) sets it
     // there, so both tracks keep their source offset.
     void setPassthroughOrigin(int64_t ts, AVRational tb);
+
+    // Decides matrix, range, primaries and transfer for props.pixelFormat in
+    // the muxer named @p muxer. Tags in props.extraOptions win; one the
+    // output cannot carry is reported in @p refused (ignored when null), and
+    // dropped from extraOptions where writing it would be wrong. Throws
+    // std::invalid_argument for a matrix the converter does not have, unless
+    // @p refused is null.
+    static void settleColour(EncodingProperties& props, const AVCodec* codec,
+                             const char* muxer, std::vector<std::string>* refused);
+    // The colour options this encoder could not honour, one sentence each.
+    const std::vector<std::string>& colourWarnings() const { return colourWarnings_; }
+
+    // The codec takes premultiplied alpha only (exr) and the pixel format has
+    // an alpha plane: colour has to be multiplied by alpha before it is sent.
+    bool wantsPremultipliedAlpha() const { return premultipliedAlpha_; }
 
     // Check if hardware encoding is active
     bool isHardwareEncoder() const { return hwDeviceCtx != nullptr; }
@@ -456,6 +491,18 @@ class Encoder
     bool sharesFrameThreads_ = false;
     DirectInputLayout directInput_; // directInputLayout()
     int directInputHeld_ = 0;       // framesHeld() for directInput_
+    std::vector<std::string> colourWarnings_;
+    bool premultipliedAlpha_ = false;
+    // Settles properties' colour description and puts it on the codec
+    // context; called once the pixel format is final.
+    void applyColour(const AVCodec* codec);
+    // Refuses rawvideo in a pixel format the container has no code for.
+    void checkRawVideoTag() const;
+    // The formats NVENC may stand in for a requested one it does not take,
+    // best first and NV12 last. The constructor moves on to the next when the
+    // GPU refuses to open with one.
+    std::vector<AVPixelFormat> nvencFallbacks_;
+    size_t nvencFallback_ = 0;
     MemoryOutput memory_;
     OutputSink sink_;
     static int sinkWrite(void* opaque, const uint8_t* data, int size);
@@ -492,7 +539,6 @@ class Encoder
     // The video codec, then the hw frames and device it ran on: close(), and
     // ~Encoder after a close() that threw before it got there.
     void freeCodecAndHardware();
-    void openOutputFile();
     void validateCodecContainerCompatibility();
     void applyMuxerOptions();
     std::string
@@ -555,7 +601,7 @@ class Encoder
     // (ensureHeaderWritten) so addInputStreams can register copied streams
     // after construction but before the first frame.
     bool headerWritten = false;
-    bool abandoned_ = false;
+    bool outputOpened_ = false;
     bool headerFailed = false;                // avformat_write_header failed once
     AVFormatContextPtr inputFormatCtx;        // source demuxer (audio/sub copy)
     std::map<int, PassStream> passMap;        // source stream idx -> handling

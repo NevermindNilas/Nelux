@@ -10,8 +10,8 @@ reachable from user code.
 
 The same allocation also never re-derived the dtype from the new file, so
 reconfiguring between an 8-bit and a 10-bit source left the output at the old
-width, and reconfiguring onto a bit depth the constructor would have rejected
-was never vetted at all.
+width, and reconfiguring onto a file the constructor would have rejected was
+never vetted at all.
 
 The properties asserted here are deliberately separate, because a fix that gets
 one right can still get the others wrong:
@@ -169,44 +169,47 @@ def test_reconfigure_onto_a_larger_file(accelerator):
     assert torch.equal(got, reference)
 
 
-def _nine_bit_clip(tmp_path):
-    """A 9-bit clip: a depth the CONSTRUCTOR rejects, so reconfigure must too.
-
-    ffv1 rather than h264 because 9-bit is outside every 8/10/12-bit hardware
-    profile; it is generated rather than committed because it exists only to be
-    refused.
-    """
+def _ffmpeg(*args):
     try:
         subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
     except (OSError, subprocess.CalledProcessError):
         pytest.skip("ffmpeg not on PATH")
-
-    out = str(tmp_path / "nine_bit.mkv")
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
-         "-i", "testsrc2=size=320x240:rate=30:duration=1",
-         "-c:v", "ffv1", "-pix_fmt", "yuv420p9le", out],
-        capture_output=True, check=True)
-    return out
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], capture_output=True, check=True)
 
 
-def test_unsupported_bit_depth_is_rejected_by_the_constructor(tmp_path):
-    with pytest.raises(RuntimeError, match="Unsupported bit depth"):
-        VideoReader(_nine_bit_clip(tmp_path), decode_accelerator="cpu")
+def test_reconfigure_onto_a_nine_bit_file_widens_to_uint16(tmp_path):
+    """9 to 16 bits follow one rule; 9 and 14 used to be rejected."""
+    nine_bit = str(tmp_path / "nine_bit.mkv")
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=0.2",
+            "-c:v", "ffv1", "-pix_fmt", "yuv420p9le", nine_bit)
+    reference = VideoReader(nine_bit, decode_accelerator="cpu").read_frame()
+    assert reference.dtype == torch.uint16
+
+    reader = VideoReader(_clip(EIGHT_BIT), decode_accelerator="cpu")
+    reader.read_frame()
+    reader.reconfigure(nine_bit)
+    assert torch.equal(reader.read_frame(), reference)
+    assert reader.frame_at(0.0).dtype == torch.uint16
 
 
-def test_reconfigure_onto_an_unsupported_depth_raises_and_closes_the_reader(tmp_path):
-    """reconfigure() must not be a second way in for a depth the ctor refuses.
+def test_reconfigure_onto_a_rejected_file_raises_and_closes_the_reader(tmp_path):
+    """reconfigure() must not be a second way in for a file the ctor refuses.
 
     And having refused it, the reader must be unusable rather than quietly
-    serving frames from the file it just rejected.
+    serving frames from the file it just rejected. A display rotation of 45
+    degrees is such a file.
     """
-    nine_bit = _nine_bit_clip(tmp_path)
+    tilted = str(tmp_path / "tilted.mp4")
+    _ffmpeg("-display_rotation", "45", "-i", _clip(EIGHT_BIT), "-c", "copy", "-frames:v", "5",
+            tilted)
+    with pytest.raises(ValueError, match="right-angle"):
+        VideoReader(tilted, decode_accelerator="cpu")
+
     reader = VideoReader(_clip(EIGHT_BIT), decode_accelerator="cpu")
     reader.read_frame()
 
-    with pytest.raises(RuntimeError, match="Unsupported bit depth"):
-        reader.reconfigure(nine_bit)
+    with pytest.raises(ValueError, match="right-angle"):
+        reader.reconfigure(tilted)
 
     with pytest.raises(RuntimeError, match="closed"):
         reader.read_frame()

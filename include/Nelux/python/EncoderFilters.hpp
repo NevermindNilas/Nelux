@@ -40,8 +40,9 @@ struct EncoderFilterGraph
     AVRational timeBase{0, 1};
     AVRational frameRate{0, 1};
     AVRational sampleAspectRatio{0, 1};
-    // The colour description the source was built with (see
+    // The format and colour description the source was built with (see
     // buildEncoderFilterGraph): every frame pushed carries these.
+    AVPixelFormat srcFormat = AV_PIX_FMT_NONE;
     AVColorSpace srcColorspace = AVCOL_SPC_UNSPECIFIED;
     AVColorRange srcRange = AVCOL_RANGE_UNSPECIFIED;
 };
@@ -55,6 +56,8 @@ struct EncoderFilterGraph
  * range), so whatever the filters convert to in between, the sink delivers
  * the pixel format the encoder opened with, in the colour description it was
  * tagged with. Auto-inserted scalers use bicubic, as the ffmpeg CLI's do.
+ * For float gray, filters that would have libswscale convert it get a graph
+ * that takes and gives gray16le instead.
  *
  * Throws std::invalid_argument for a string that is not such a graph (does
  * not parse, names an unknown or a hardware filter, has other than one input

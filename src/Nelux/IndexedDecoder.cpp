@@ -1,5 +1,7 @@
 #include <IndexedDecoder.hpp>
 #include <CxCore.hpp>
+#include <PacketPalette.hpp>
+#include <backends/Decoder.hpp>
 #include <Frame.hpp>
 #include <cpu/AutoToRGB.hpp>
 #ifdef NELUX_ENABLE_CUDA
@@ -27,7 +29,7 @@ void checkedDecode(int result, const char* operation)
 // frames must be drained at EOF. Packet counts are not frame counts.
 class RawSource {
 public:
-    RawSource(const std::string& path, int threads, int requestedStream)
+    RawSource(const std::string& path, int threads, int requestedStream, int channels)
     {
         AVFormatContext* raw = nullptr;
         checked(avformat_open_input(&raw, path.c_str(), nullptr, nullptr), "open index source");
@@ -41,7 +43,9 @@ public:
         if (streamIndex < 0)
             throw std::runtime_error("No video stream in index source");
         auto* stream = format->streams[streamIndex];
-        const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+        const AVCodec* decoder = alphaDecoderFor(stream, channels);
+        if (!decoder)
+            decoder = avcodec_find_decoder(stream->codecpar->codec_id);
         if (!decoder)
             throw std::runtime_error("No software decoder available for exact indexing");
         codec.reset(avcodec_alloc_context3(decoder));
@@ -51,10 +55,12 @@ public:
         checked(avcodec_parameters_to_context(codec.get(), stream->codecpar), "configure index codec");
         codec->pkt_timebase = stream->time_base;
         codec->thread_count = threads;
+        configureSoftwareDecoder(codec.get(), channels);
         checked(avcodec_open2(codec.get(), decoder, nullptr), "open index codec");
         for (unsigned i = 0; i < format->nb_streams; ++i)
             if (static_cast<int>(i) != streamIndex)
                 format->streams[i]->discard = AVDISCARD_ALL;
+        palette.reset(stream);
     }
 
     bool next(Frame& frame)
@@ -68,7 +74,7 @@ public:
             if (draining) return false;
             do {
                 av_packet_unref(packet.get());
-                result = av_read_frame(format.get(), packet.get());
+                result = palette.read(format.get(), packet.get(), streamIndex);
                 if (result == AVERROR_EOF) {
                     checkedDecode(avcodec_send_packet(codec.get(), nullptr), "drain index codec");
                     draining = true;
@@ -79,6 +85,10 @@ public:
             if (!draining) {
                 if (isDamagedPacket(format.get(), packet.get()))
                     checkedDecode(AVERROR_INVALIDDATA, "corrupt indexed packet");
+                // An empty packet repeats the previous frame (Theora) and yields
+                // none; avcodec_send_packet rejects it.
+                if (packet->size == 0 && packet->side_data_elems == 0)
+                    continue;
                 checkedDecode(avcodec_send_packet(codec.get(), packet.get()), "send indexed packet");
             }
         }
@@ -86,6 +96,7 @@ public:
 
     bool seek(int64_t pts)
     {
+        palette.beforeSeek(format.get(), streamIndex);
         if (av_seek_frame(format.get(), streamIndex, pts, AVSEEK_FLAG_BACKWARD) < 0)
             return false;
         avcodec_flush_buffers(codec.get());
@@ -95,10 +106,12 @@ public:
     }
     AVRational timeBase() const { return format->streams[streamIndex]->time_base; }
     AVCodecID codecId() const { return codec->codec_id; }
+    AVColorRange grayRange() const { return grayRangeOf(format->streams[streamIndex]); }
 private:
     AVFormatContextPtr format;
     AVCodecContextPtr codec;
     AVPacketPtr packet;
+    PacketPalette palette;
     int streamIndex = -1;
     bool draining = false;
 };
@@ -114,16 +127,15 @@ struct SeekMismatch {};
 struct IndexedDecoder::Impl {
     explicit Impl(Config value) : config(std::move(value))
     {
-        converter.setForce8Bit(config.force8Bit);
         converter.setOutputChannels(config.channels);
-        converter.setOutputSize(config.width, config.height);
+        converter.setFixedOutput(config.width, config.height, config.dtype == nelux::kUInt8);
         converter.setResizeFilter(config.resizeFilter);
     }
 
     void index()
     {
         if (indexed) return;
-        RawSource scan(config.path, config.threads, config.streamIndex);
+        RawSource scan(config.path, config.threads, config.streamIndex, config.channels);
         Frame frame;
         std::vector<int64_t> newPts, newAnchors;
         std::vector<std::pair<double, double>> newTiming;
@@ -157,7 +169,7 @@ struct IndexedDecoder::Impl {
         mapping->timing = std::move(newTiming);
         mapping->timeBaseNum = timeBase.num;
         mapping->timeBaseDen = timeBase.den;
-        mapping->canSeek = canSeek;
+        mapping->canSeek = seekable;
         mapping->gpuCanSeek = gpuCanSeek;
         if (const auto source = pathFromUtf8(config.path); std::filesystem::is_regular_file(source)) {
             mapping->path = utf8FromPath(std::filesystem::weakly_canonical(source));
@@ -180,7 +192,10 @@ struct IndexedDecoder::Impl {
             if (config.asyncFrames) gpu->enableAsyncFrameRelease();
         } else
 #endif
-            cpu = std::make_unique<RawSource>(config.path, config.threads, config.streamIndex);
+        {
+            cpu = std::make_unique<RawSource>(config.path, config.threads, config.streamIndex, config.channels);
+            converter.setGrayRange(cpu->grayRange());
+        }
         nextOrdinal = 0;
     }
 

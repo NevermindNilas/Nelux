@@ -136,16 +136,19 @@ def transcode(source, output_path=None, *, format="mp4", start=0.0, end=None,
         output_path = target = os.fspath(output_path)
     settings = _transcode_settings(source, target, encoder_options.get("codec"),
                                    encoder_options.get("pixel_format"))
+    if not encoder_options.get("strict"):  # a strict encoder refuses a format it does not take
+        encoder_options.pop("pixel_format", None)  # settings has the one it does
     for key in ("width", "height"):
         if encoder_options.pop(key, settings[key]) != settings[key]:
             raise ValueError(f"transcode keeps the source's {key} ({settings[key]}); "
                              "decode with VideoReader and use VideoEncoder(resize=True) to scale")
     if encoder_options.get("fps") is not None:
         settings.pop("_frame_rate", None)  # the caller's rate replaces the source's
-    options = settings.pop("options")
-    options.update(encoder_options.pop("options", None) or {})
-    settings.update(encoder_options)
-    with VideoEncoder(output_path, format=format, options=options, **settings) as encoder:
+    # The source's tags go in apart from the caller's options, which win.
+    settings["_decoded_frames"] = settings.pop("options")
+    # None means "default" for every encoder keyword: here the source's setting.
+    settings.update((k, v) for k, v in encoder_options.items() if v is not None)
+    with VideoEncoder(output_path, format=format, **settings) as encoder:
         if audio or subtitles:
             encoder.add_passthrough(source, audio=audio, subtitles=subtitles, start=start,
                                     end=end, allow_transcode=allow_transcode)

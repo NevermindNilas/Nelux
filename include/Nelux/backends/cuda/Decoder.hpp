@@ -7,6 +7,9 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <array>
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -50,7 +53,8 @@ public:
      *
      * When resizeWidth and resizeHeight are both > 0, the cuvid decoder is
      * opened with the `resize=WxH` option so frames come out of NVDEC already
-     * scaled on the GPU. Output tensor dims + properties.width/height will
+     * scaled on the GPU (MPEG-1/2/4 and VC-1, whose cuvid scaler is broken, are
+     * scaled on the CPU instead). Output tensor dims + properties.width/height will
      * reflect the resize target.
      */
     Decoder(const std::string& filePath, int numThreads, int cudaDeviceIndex,
@@ -226,10 +230,18 @@ protected:
      *        RGB48LE. Callers that consume the result as 8-bit (the ML path)
      *        must leave this at 1 regardless of the source bit depth.
      */
-    void transferAndConvertFrame(AVFrame* hwFrame, void* outputBuffer, int outputPitch = 0,
+    void transferAndConvertFrame(Frame& hwFrame, void* outputBuffer, int outputPitch = 0,
                                  int elemSize = 1);
-    void transferAndConvertRawFrame(AVFrame* swFrame, void* outputBuffer,
-                                    int outputPitch = 0, int elemSize = 1);
+    // The same for a frame in host memory: the CPU path's converter, then an upload.
+    void convertHostFrame(Frame& frame, void* outputBuffer, int outputPitch, int elemSize);
+    // Whether the surface must be scaled to the output size on the CPU.
+    bool needsHostScale(const AVFrame* hwFrame) const;
+
+    // Fill streamTags_ from the opened stream.
+    void initStreamColorTags();
+    // The colour tags FFmpeg's software decoder would put on this frame.
+    void resolveColorTags(const AVFrame* hwFrame, AVColorSpace& space,
+                          AVColorPrimaries& primaries, AVColorRange& range) const;
 
     /**
      * @brief Take the next decoded frame off the producer queue, ready to convert.
@@ -296,7 +308,8 @@ protected:
     // Record decodeCompleteEvent_ on cudaStream_ (checked).
     void recordDecodeComplete();
 
-    // Static callback for FFmpeg hardware pixel format selection
+    // Static callback for FFmpeg hardware pixel format selection: CUDA frames,
+    // until the stream changes size
     static AVPixelFormat getHwFormat(AVCodecContext* ctx, const AVPixelFormat* pix_fmts);
 
 private:
@@ -338,17 +351,41 @@ private:
     // Serialize access to shared CUDA buffers/stream across threads.
     std::mutex cudaDecodeMutex_;
 
-    // --- rawvideo passthrough (NVDEC path for uncompressed input) ---
-    // cuvid has no rawvideo codec, so when the demuxer reports
-    // AV_CODEC_ID_RAWVIDEO we open the FFmpeg software rawvideo decoder for
-    // parsing/framing. The consumer converts software frames to RGB24 and
-    // uploads them directly into the CUDA output path.
-    bool rawPassthroughMode_ = false;
-    // Cached software conversion state used before the device upload.
-    SwsContext* rawSwsCtx_ = nullptr;
-    // Pre-allocated scratch frame that rawSwsCtx_ writes into. Reused across
-    // frames; only one producer thread, so no extra sync needed.
-    AVFrame* rawSwsFrame_ = nullptr;
+    // What the stream says about colour where CUVID's frames do not. A "live"
+    // tag comes from each frame when the bitstream describes it, so a change
+    // mid-stream is followed; the values below are the fallback.
+    struct StreamColorTags
+    {
+        AVColorSpace space = AVCOL_SPC_UNSPECIFIED;
+        AVColorPrimaries primaries = AVCOL_PRI_UNSPECIFIED;
+        AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+        bool liveSpace = false;
+        bool liveRange = false;
+        bool gray = false; // Monochrome source: the surface's chroma means nothing
+    };
+    StreamColorTags streamTags_;
+
+    // --- frames in host memory ---
+    // cuvid has no rawvideo codec and mishandles odd-sized VP8, so codecCtx is
+    // then a software decoder. The consumer converts its frames on the CPU and
+    // uploads them into the CUDA output path.
+    bool hostFrames_ = false;
+    // resize= on a codec whose cuvid scaler is broken: download, scale, upload.
+    bool scaleOnHost_ = false;
+
+    // The size and the surface format of the stream's sequence headers, as
+    // getHwFormat sees them.
+    struct SizeWatch
+    {
+        int calls = 0;              // of getHwFormat
+        std::array<int, 4> first{}; // padded and output size of the first header
+        AVPixelFormat surface = AV_PIX_FMT_NONE; // of the first header
+        bool mayShrink = false;     // to a smaller coded size
+        std::atomic<bool> changed{false};
+    };
+    std::unique_ptr<SizeWatch> sizeWatch_;
+    std::unique_ptr<nelux::conversion::cpu::AutoToRGBConverter> hostConverter_;
+    std::vector<uint8_t> hostRgb_; // hostConverter_'s output, reused across frames
 };
 
 } // namespace nelux::backends::cuda

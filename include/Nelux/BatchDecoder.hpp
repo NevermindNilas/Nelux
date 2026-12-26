@@ -1,17 +1,20 @@
 #pragma once
 
+#include <PacketPalette.hpp>
 #include <Tensor.hpp>
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <vector>
 
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
 }
 
 namespace nelux {
+
+namespace conversion::cpu { class AutoToRGBConverter; }
 
 /**
  * @brief BatchDecoder provides efficient batch frame decoding
@@ -36,14 +39,13 @@ public:
     /**
      * @brief Construct a BatchDecoder with the given configuration
      * @param config Configuration specifying output tensor properties
+     * @param palette Palette keeper of the demuxer decode_batch() will read
      */
-    explicit BatchDecoder(const Config& config);
+    BatchDecoder(const Config& config, PacketPalette& palette);
 
     ~BatchDecoder();
 
-    // Owns a raw SwsContext freed in the destructor, so the implicitly generated
-    // copy operations would double-free it. Not needed -- the only instance
-    // lives in a unique_ptr.
+    // Not needed -- the only instance lives in a unique_ptr.
     BatchDecoder(const BatchDecoder&) = delete;
     BatchDecoder& operator=(const BatchDecoder&) = delete;
     BatchDecoder(BatchDecoder&&) = delete;
@@ -56,7 +58,6 @@ public:
      * @param fmt_ctx AVFormatContext for the video file
      * @param codec_ctx AVCodecContext for decoding
      * @param stream_idx Video stream index
-     * @param sws_ctx SwsContext for pixel format conversion (can be nullptr)
      * @param total_frames Total number of frames in the video
      * @param position_valid True when nothing has moved fmt_ctx's read position
      *        since the previous decode_batch call, so the remembered position
@@ -70,7 +71,6 @@ public:
         AVFormatContext* fmt_ctx,
         AVCodecContext* codec_ctx,
         int stream_idx,
-        SwsContext* sws_ctx,
         int64_t total_frames,
         bool position_valid = false);
 
@@ -95,27 +95,12 @@ private:
     // position_valid, since the demuxer is shared with the streaming path.
     int64_t retainedFrame_ = -1;
 
-    // Cached RGB24 scaling context for copyFrameToOutput. Building an SwsContext
-    // per decoded frame (scaling tables, SIMD init) dominated batch decode, so
-    // it is reused and only rebuilt when the source frame geometry/format
-    // changes. Freed in the destructor. There is no scratch buffer any more —
-    // copyFrameToOutput scales straight into the output tensor.
-    SwsContext* copySws_ = nullptr;
-    int copySwsSrcW_ = -1;
-    int copySwsSrcH_ = -1;
-    int copySwsSrcFmt_ = -1; // AVPixelFormat
-    // Colour matrix / range the cached context was configured for. Part of the
-    // key because the YUV->RGB coefficients are baked into the context by
-    // sws_setColorspaceDetails; a stream that changes its VUI mid-file (some
-    // H.264 encoders re-tag at an IDR) must not keep the stale matrix.
-    int copySwsSrcCs_ = -1;    // AVColorSpace
-    int copySwsSrcRange_ = -1; // AVColorRange (after UNSPECIFIED->MPEG folding)
-    // Destination geometry the cached context was built for. config_ is
-    // immutable for the life of a BatchDecoder today, but keying on it keeps
-    // the cache self-correcting if the output size ever changes under instance
-    // reuse.
-    int copySwsDstW_ = -1;
-    int copySwsDstH_ = -1;
+    // The streaming path's converter, pinned to RGB24 at the configured size, so
+    // a batch and an iteration cannot disagree about a colour. It keeps its
+    // scaling context across frames and scales straight into the output tensor.
+    std::unique_ptr<conversion::cpu::AutoToRGBConverter> converter_;
+    // Palette of the shared demuxer's stream; owned by the caller.
+    PacketPalette& palette_;
     // Trailing bytes reserved past the visible output so libswscale writing the
     // final row of the final slice cannot run past the allocation. One AVX-512
     // register is 64 bytes; double it and round up.
@@ -251,13 +236,11 @@ private:
      * @param frame Source AVFrame
      * @param output Output tensor
      * @param positions Positions in the batch dimension to copy to
-     * @param sws_ctx SwsContext for conversion
      */
     void copyFrameToOutput(
         AVFrame* frame,
         nelux::Tensor& output,
-        const std::vector<size_t>& positions,
-        SwsContext* sws_ctx);
+        const std::vector<size_t>& positions);
     // Zero-alloc fan-out: scatter one decoded frame to `count` batch
     // positions. Identical pixels to the vector overload; avoids the
     // per-target std::vector alloc on the hot path.
@@ -265,8 +248,7 @@ private:
         AVFrame* frame,
         nelux::Tensor& output,
         const size_t* positions,
-        size_t count,
-        SwsContext* sws_ctx);
+        size_t count);
 };
 
 } // namespace nelux

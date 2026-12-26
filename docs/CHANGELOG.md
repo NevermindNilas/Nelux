@@ -1,4 +1,29 @@
 
+### **Version 0.28.0 (2026-12-26)**
+
+- **Colours checked against FFmpeg for every pixel format, tag and container.**
+  YUV video that was already right gives the same bytes as before.
+- **`decode_batch` and `frame_at` could damage neighbouring frames or crash** at
+  some widths, portrait 1080x1920 among them, and on streams that change size or
+  bit depth.
+- **Crushed blacks and wrong grays**: untagged and limited-range gray,
+  `color_format="gray"` (now the source's own luma), gray10/gray12 output.
+- **RGB output (libx264rgb, PNG, VP9 gbrp, ...) was tagged as limited-range
+  YUV**, which ffmpeg or browsers showed with wrong colours.
+- **HD video in files that cannot say BT.709** (mjpeg, VP8, WebP, mpeg4 in AVI,
+  ...) is converted with BT.601, which their readers assume.
+- **NVDEC**: untagged HD video is BT.601 as on the CPU; the range of AV1 and VP9
+  is honoured; readers in different threads no longer mix up their matrices;
+  MPEG-1/2/4 and VC-1 can be resized; GBR, raw video and odd sizes are right. A
+  video that changes size or format part way through raises instead of returning garbage.
+- **New**: YCgCo decoding, VP8/VP9/HEVC alpha with `"rgba"`, every bit depth opens
+  (9 and 14 bits, RGB555/565, 32-bit float as uint16), HDR10 metadata in
+  `transcode`, 10-bit or 4:4:4 instead of nv12 when NVENC does not take a
+  `pixel_format`, and `create_encoder` with any `VideoEncoder` keyword.
+- **Raises or warns instead of writing wrong colours**: a `colorspace` the
+  conversion lacks, colour options the file cannot carry, raw video in a pixel
+  format the container cannot name.
+
 ### **Version 0.27.1 (2026-12-24)**
 
 - **`resize` shifted the colours of RGB sources**, by up to 22 levels of 255,

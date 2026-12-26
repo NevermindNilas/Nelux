@@ -5,6 +5,125 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-26
+
+Every pixel format, colour tag and container was compared with FFmpeg and with
+the H.273 formulas, decoding and encoding. YUV video that was already right
+decodes and encodes to the same bytes as before.
+
+### Added
+
+- **YCgCo video is decoded with its own matrix** (Resolume DXV3 HQ, some H.264
+  and HEVC files), on the CPU and on NVDEC, and chroma-derived-nc follows the
+  primaries. Opening a stream with a matrix Nelux cannot decode (bt2020c,
+  ictcp, chroma-derived-c, smpte2085, ipt-c2, ycgco-re, ycgco-ro) gives a
+  RuntimeWarning.
+- **`color_format="rgba"` returns the alpha of VP8 and VP9** in WebM and
+  Matroska and of HEVC with an alpha layer, and straight colour for OpenEXR,
+  which stores it premultiplied.
+- **`transcode` carries HDR10 metadata** (mastering display, content light
+  level, ambient viewing environment) to the encoder and the container, as the
+  ffmpeg CLI does. Tags the container leaves out come from the stream.
+- **`VideoReader.create_encoder` takes any `VideoEncoder` keyword** (`codec`,
+  `pixel_format`, `options`, ...); `width`, `height` and `fps` replace the
+  reader's.
+
+### Changed
+
+- **Every bit depth opens.** Up to 8 bits per component gives uint8 (RGB555,
+  RGB565, 1-bit images), more gives uint16: 9 and 14 bits used to raise, and
+  32-bit float gave uint32 garbage in `frame_at()` and `decode_batch()`.
+- **A `pixel_format` NVENC does not take becomes the closest one the GPU opens**
+  (p010le, yuv444p10msble, yuv444p) instead of always nv12. h264_nvenc stays at
+  8 bits, and 8-bit 4:2:2 and RGB stay nv12. In `transcode` a format any encoder does
+  not take becomes the one ffmpeg's `-pix_fmt` picks, tagged for what it is:
+  libx264rgb with yuv420p showed white as yellow.
+- **Colour options that would give a wrong file are no longer silent.** A
+  `colorspace` the RGB conversion does not have raises ValueError; a
+  `colorspace` or `color_range` the file cannot carry gives a RuntimeWarning
+  before the output file is touched, with `strict=True` too.
+- **NVDEC raises when a video changes its frame size, bit depth or chroma format
+  part way through** and names `decode_accelerator="cpu"`. It returned green or stale pictures, or
+  too few frames. VP9 and AV1 that only shrink still work with `resize`.
+- **Raw video in a pixel format the container has no code for raises
+  RuntimeError**, in `transcode` too; the file read back as another format. Raw
+  video in `.mov` defaults to rgb24.
+- `.tif` and `.jp2` images default to rgb24, vc2 keeps its own default bit rate
+  (4 Mb/s left a flat gray picture), and exr output multiplies colour by alpha.
+
+### Fixed
+
+- **`decode_batch()` and `frame_at()` could write past a frame** when the width
+  leaves 8 to 15 pixels over a multiple of 16, portrait 1080x1920 among them:
+  wrong pixels in a neighbouring frame of the batch, or a damaged heap and a
+  crash.
+- **A stream whose frame size or bit depth is not the one it was opened with**,
+  or changes on the way, crashed or returned garbage. Its frames are scaled and
+  converted to the opened size and dtype. H.264 and HEVC with a cropped left
+  edge decode to exactly the visible picture, in `transcode` too, where NVENC
+  got the uncropped picture squeezed into the cropped size.
+- **Crushed blacks and clipped whites in gray sources**: untagged gray above 8
+  bits, gray with alpha, and 8-bit gray once resized. Untagged gray is full
+  range everywhere, and gray tagged limited is expanded everywhere.
+- **`color_format="gray"` gives a YUV source's own luma.** It was weighted with
+  BT.709 for every source. RGB and palette sources use BT.601, as in ffmpeg.
+- **RGB and palette output was tagged as limited-range YUV** (libx264rgb, PNG,
+  VP9 gbrp, ffv1 RGB, ...). ffmpeg read libx264rgb files as YUV, and browsers
+  crushed the blacks of PNG and VP9 ones. It is tagged as full-range RGB, and
+  PNG files no longer get cICP, gAMA and cHRM chunks.
+- **HD video in files that cannot say BT.709 is converted with BT.601**, which
+  is what ffmpeg and nelux decode them with: mjpeg, VP8, WebP, speedhq, YUV
+  TIFF and JPEG 2000 images, and mpeg4, ffv1, rawvideo and others in AVI, NUT,
+  MPEG-TS, Y4M, WMV and FLV. A player that guesses BT.709 from the size, such as
+  mpv, shows them differently than before; `options={"colorspace": "bt709"}`
+  gives the old conversion.
+- dnxhd is always BT.709, prores and prores_aw tag SD as smpte170m, vc2 accepts
+  smpte170m, and SD video no longer claims BT.470BG primaries.
+- **gray10, gray12 and gray+alpha output was limited range**, read back with
+  gray blacks. grayf32 stores 0.0 to 1.0, and RGB to gray uses the BT.601
+  weights at every size and depth.
+- uint16 and float grayscale frames keep their depth in 10-bit and deeper
+  colour formats, RGB surfaces given to NVENC are tagged BT.601 limited range,
+  as NVENC codes them, and xyz12 output from 8-bit RGB is no longer skewed.
+- **8-bit RGB written to deeper RGB** (10 to 16-bit PNG, TIFF and DPX, r210,
+  EXR, PFM) reaches full white; it stopped at 1020 of 1023. Float gray keeps its
+  values through filters that work in another pixel format.
+- int8, uint32, uint64 and similar frames are clamped to 0-255 instead of
+  wrapping, and bool frames are black and white.
+- **NVDEC took untagged HD video for BT.709**; it is BT.601 at every size, as on
+  the CPU and in ffmpeg. It also ignored the tags CUVID does not report: the
+  range of AV1, the matrix and range of VP9, and container-only tags.
+  Full-range AV1 and VP9 had crushed blacks and clipped whites.
+- **NVDEC readers in different threads could use each other's colour matrix.**
+- **NVDEC colours of HEVC GBR, monochrome AV1, full-range SMPTE 240M and FCC,
+  and raw video**; frames of an odd width or height, which had green rows or
+  came back shifted; and `resize` on MPEG-1/2/4 and VC-1, which returned green
+  or striped frames. Raw video, odd-sized VP8, these resizes and MPEG-1/2 whose
+  width is not a multiple of 16, which had a green right edge, go through the
+  CPU converter and are uploaded. Monochrome HEVC and H.264, which NVDEC cannot
+  decode, are refused at open.
+- `decode_batch()` on NVDEC reads the reader's `stream_index`, not the default
+  stream.
+- `decode_image(device="cuda")` decodes RGB-coded, 4:4:1 and FFmpeg's
+  limited-range JPEGs on the CPU: nvJPEG gave wrong colours.
+  `encode_image(format="jpeg")` accepts grayscale CUDA tensors.
+- **`transcode` with an NVENC codec corrupted monochrome H.264**, and dropped
+  to 8 bits when asked for yuv420p10le. Limited-range and float gray keep black
+  and white where they are, also in PNG and TIFF, EXR alpha is converted,
+  yuv410p has no chroma seams, and YUV with a matrix libswscale lacks keeps it
+  or raises ValueError. `pixel_format=None` means the source's format.
+- `transcode` of video whose colour tags only the container has converted the
+  picture from BT.601 and kept the tags, a visible shift. The picture and the
+  tags both stay.
+- `VideoEncoder(options={"pixel_format": ...})` is the `pixel_format` argument.
+  It opened the codec for other frames than it was sent. Two different values
+  raise ValueError.
+- Wrong colours in 16-bit output of deep 4:2:0 sources at an odd width; XYZ
+  (digital cinema) colours in 8-bit and resized output; black frames, or the
+  wrong palette, after a seek in palette video in MOV and AVI.
+- A pixel format that cannot be converted raises RuntimeError instead of ending
+  the process, and Theora streams with repeat packets can be indexed.
+
 ## [0.27.1] - 2026-12-24
 
 ### Fixed

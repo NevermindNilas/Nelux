@@ -2,7 +2,9 @@
 
 extern "C"
 {
+#include <libavutil/bswap.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/intfloat.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
@@ -196,12 +198,8 @@ class RGBToAutoConverter
             std::memcpy(paddedSource_.data(), srcData[0], srcBytes);
             srcData[0] = paddedSource_.data();
         }
-        int result = sws_scale(swsContext, srcData, srcLineSize, 0, src_height,
-                               dstData, dstLineSize);
-        if (result <= 0)
-        {
+        if (!runSwscale(srcData[0], srcLineSize[0], dstData, dstLineSize))
             throw std::runtime_error("sws_scale failed in RGBToAutoConverter");
-        }
 
         // The palette av_frame_get_buffer allocated for PAL8 is zeroed; fill
         // it with BGR8's, as avpriv_set_systematic_pal2 does for vf_scale.
@@ -295,15 +293,90 @@ class RGBToAutoConverter
             return FastPath::None;
         if (!rgbDestination())
             return FastPath::Yuv;
-        return dst_fmt == swsDestination() ? FastPath::Rgb : FastPath::None;
+        return dst_fmt == AV_PIX_FMT_PAL8 ? FastPath::None : FastPath::Rgb;
+    }
+
+    // libswscale takes 8-bit RGB to a deeper RGB format through limited-range
+    // YUV, white as 1020 of 1023. From 16 bits a sample is only shifted, so
+    // such a frame goes in widened (value * 257).
+    AVPixelFormat swsSource() const
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(dst_fmt);
+        if (!desc || !(desc->flags & AV_PIX_FMT_FLAG_RGB) || desc->comp[0].depth <= 8)
+            return src_fmt;
+        return src_fmt == AV_PIX_FMT_RGB24  ? AV_PIX_FMT_RGB48
+               : src_fmt == AV_PIX_FMT_RGBA ? AV_PIX_FMT_RGBA64
+                                            : src_fmt;
     }
 
     // libswscale cannot write PAL8 (msrle and smc take nothing else).
     // Do what ffmpeg's scale filter does: scale to BGR8, whose bytes
     // index the fixed 3-3-2 palette written after each frame.
+    // Float RGB it writes only through that YUV; its 16-bit planes hold every
+    // sample as it came.
     AVPixelFormat swsDestination() const
     {
+        if (floatDestination())
+            return av_pix_fmt_count_planes(dst_fmt) == 4 ? AV_PIX_FMT_GBRAP16
+                                                         : AV_PIX_FMT_GBRP16;
         return dst_fmt == AV_PIX_FMT_PAL8 ? AV_PIX_FMT_BGR8 : dst_fmt;
+    }
+
+    bool floatDestination() const
+    {
+        return dst_fmt == AV_PIX_FMT_GBRPF32LE || dst_fmt == AV_PIX_FMT_GBRPF32BE ||
+               dst_fmt == AV_PIX_FMT_GBRAPF32LE || dst_fmt == AV_PIX_FMT_GBRAPF32BE;
+    }
+
+    // One frame of src_fmt through swsContext into planes of dst_fmt.
+    bool runSwscale(const uint8_t* src, int srcStride, uint8_t* const dst[4],
+                    const int dstStride[4])
+    {
+        if (swsSource() != src_fmt)
+        {
+            const size_t samples = size_t(srcStride) * src_height;
+            wideSource_.resize(samples + kSourcePadding / 2);
+            for (size_t i = 0; i < samples; ++i)
+                wideSource_[i] = static_cast<uint16_t>(src[i] * 257);
+            src = reinterpret_cast<const uint8_t*>(wideSource_.data());
+            srcStride *= 2;
+        }
+        const uint8_t* srcData[4] = {src, nullptr, nullptr, nullptr};
+        const int srcLineSize[4] = {srcStride, 0, 0, 0};
+        if (!floatDestination())
+            return sws_scale(swsContext, srcData, srcLineSize, 0, src_height, dst, dstStride) > 0;
+
+        nelux::Frame& integer = integerFrame();
+        if (sws_scale(swsContext, srcData, srcLineSize, 0, src_height, integer.get()->data,
+                      integer.get()->linesize) <= 0)
+            return false;
+        const bool swap = dst_fmt != AV_PIX_FMT_GBRPF32 && dst_fmt != AV_PIX_FMT_GBRAPF32;
+        for (int p = 0; p < av_pix_fmt_count_planes(dst_fmt); ++p)
+            for (int y = 0; y < height; ++y)
+            {
+                const auto* from = reinterpret_cast<const uint16_t*>(
+                    integer.getData(p) + ptrdiff_t(y) * integer.getLineSize(p));
+                auto* to = reinterpret_cast<uint32_t*>(dst[p] + ptrdiff_t(y) * dstStride[p]);
+                for (int x = 0; x < width; ++x)
+                {
+                    const uint32_t bits = av_float2int(from[x] / 65535.0f);
+                    to[x] = swap ? av_bswap32(bits) : bits;
+                }
+            }
+        return true;
+    }
+
+    // The 16-bit planes a float destination is filled from.
+    nelux::Frame& integerFrame()
+    {
+        if (!integerFrame_.get()->buf[0])
+        {
+            integerFrame_.get()->format = swsDestination();
+            integerFrame_.get()->width = width;
+            integerFrame_.get()->height = height;
+            integerFrame_.allocateBuffer(32);
+        }
+        return integerFrame_;
     }
 
     static bool graySource(AVPixelFormat srcFmt)
@@ -315,7 +388,9 @@ class RGBToAutoConverter
     bool rgbDestination() const
     {
         const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(swsDestination());
-        return desc && (desc->flags & AV_PIX_FMT_FLAG_RGB);
+        // XYZ too: swscale reaches it through RGB, and a YUV matrix set here
+        // skewed that step.
+        return desc && (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_XYZ));
     }
 
     // Derive destination range. Explicit override > YUVJ pixfmt > limited default.
@@ -380,7 +455,7 @@ class RGBToAutoConverter
             // benefit. See v0.11.0 decode-side change for the same reasoning
             // (tests/output/pixfmt_matrix/REPORT.md).
             const AVPixelFormat swsDst = swsDestination();
-            swsContext = sws_getContext(src_width, src_height, src_fmt, width,
+            swsContext = sws_getContext(src_width, src_height, swsSource(), width,
                                         height, swsDst, sws_flags, nullptr,
                                         nullptr, nullptr);
 
@@ -578,10 +653,7 @@ class RGBToAutoConverter
             std::memset(ref[p], 0, size_t(refStride[p]) * rows);
             std::memset(out[p], 0, size_t(outStride[p]) * rows);
         }
-        const uint8_t* probeData[4] = {probe.data(), nullptr, nullptr, nullptr};
-        const int probeStride[4] = {srcStride, 0, 0, 0};
-        bool same = sws_scale(swsContext, probeData, probeStride, 0, height, ref,
-                              refStride) > 0;
+        bool same = runSwscale(probe.data(), srcStride, ref, refStride);
         plan.fn(plan, probe.data(), srcStride, out, outStride, 0, height);
 
         // Luma up to the edge of the last chroma sample: an encoder that codes
@@ -630,6 +702,8 @@ class RGBToAutoConverter
     int cachedNumPlanes_ = 0;
     // The padded copy of a source sws_scale could over-read past a page.
     std::vector<uint8_t> paddedSource_;
+    std::vector<uint16_t> wideSource_; // see swsSource
+    nelux::Frame integerFrame_;
 };
 
 } // namespace cpu

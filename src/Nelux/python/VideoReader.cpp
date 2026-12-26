@@ -1061,9 +1061,14 @@ py::object VideoReader::tensorToOutput(const nelux::Tensor& t) const
 
 nelux::Tensor VideoReader::makeLikeOutputTensor() const
 {
-    return nelux::empty(
-        {properties.height, properties.width, outChannels_},
-        nelux::TensorOptions().dtype(tensor.dtype()).device(tensor.device()));
+    // 128 elements of slack: at some widths swscale stores whole SIMD registers
+    // past the last pixel.
+    const int64_t elements =
+        static_cast<int64_t>(properties.height) * properties.width * outChannels_;
+    return nelux::empty({elements + 128},
+                        nelux::TensorOptions().dtype(tensor.dtype()).device(tensor.device()))
+        .narrow(0, 0, elements)
+        .view({properties.height, properties.width, outChannels_});
 }
 
 bool VideoReader::seek(double timestamp)
@@ -1847,23 +1852,14 @@ int VideoReader::length() const
 // rather than only out of the constructor.
 static nelux::ScalarType scalarTypeFromBitDepth(int bit_depth)
 {
-    switch (bit_depth)
+    if (bit_depth < 1)
     {
-    case 8:
-        NELUX_DEBUG("Setting tensor data type to nelux::kUInt8");
-        return nelux::kUInt8;
-    case 10:
-    case 12:
-    case 16:
-        NELUX_DEBUG("Setting tensor data type to nelux::kUInt16");
-        return nelux::kUInt16;
-    case 32:
-        NELUX_DEBUG("Setting tensor data type to nelux::kUInt32");
-        return nelux::kUInt32;
-    default:
         NELUX_WARN("Unsupported bit depth: {}", bit_depth);
         throw std::runtime_error("Unsupported bit depth: " + std::to_string(bit_depth));
     }
+    // Every conversion writes 8- or 16-bit samples; 32-bit float sources come
+    // out as uint16 too.
+    return bit_depth <= 8 ? nelux::kUInt8 : nelux::kUInt16;
 }
 
 nelux::ScalarType VideoReader::findTypeFromBitDepth()
@@ -2032,6 +2028,22 @@ void VideoReader::setFrameIndex(std::shared_ptr<nelux::IndexedDecoder::Index> in
     py::gil_scoped_release release;
     std::unique_lock<std::shared_mutex> lock(lifecycleMu_);
     indexedDecoderLocked().setIndex(std::move(index));
+}
+
+std::string VideoReader::unsupportedMatrix() const
+{
+    // These need more than a 3x3 matrix, or a definition swscale does not have.
+    static constexpr const char* names[] = {"bt2020c", "ictcp",   "chroma-derived-c", "smpte2085",
+                                            "ipt-c2",  "ycgco-re", "ycgco-ro"};
+    return underReaderLockRead([&](nelux::Decoder*) {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(properties.pixelFormat);
+        const bool yuv = desc && desc->nb_components >= 3 &&
+                         !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_XYZ));
+        for (const char* name : names)
+            if (yuv && properties.colorSpace == name)
+                return properties.colorSpace;
+        return std::string();
+    });
 }
 
 void VideoReader::enableAsyncFrames()

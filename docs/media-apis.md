@@ -91,8 +91,14 @@ Calls synchronize before releasing host bitstreams and reusing codec state;
 the API does not promise asynchronous host return. EXIF orientation is not
 applied by the nvJPEG path. Other image formats use the CPU API.
 
+nvJPEG takes every JPEG for full-range YCbCr. JPEGs that store RGB (an Adobe
+marker with transform 0, or component ids `R`, `G`, `B`), FFmpeg's limited-range
+ones (a `CS=ITU601` comment) and subsamplings it does not know (4:4:1) are
+decoded on the CPU and uploaded instead, so both devices give the same colours.
+
 PNG encoding preserves 8/16-bit grayscale, RGB, and RGBA. JPEG encoding accepts
-8-bit RGB or grayscale on CPU; CUDA JPEG requires RGB uint8. JPEG rejects alpha.
+8-bit RGB or grayscale; a grayscale CUDA tensor is copied to the CPU and encoded
+there, RGB uses nvJPEG. JPEG rejects alpha.
 `quality` is 1–100 on libjpeg's scale; equal quality does not promise identical
 CPU/GPU bytes. `subsampling` selects chroma subsampling, `"444"` (default),
 `"422"` or `"420"`, on both CPU and CUDA; grayscale ignores it. The nvJPEG runtime

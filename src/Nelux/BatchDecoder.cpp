@@ -1,5 +1,6 @@
 #include "BatchDecoder.hpp"
 #include <cpu/AutoToRGB.hpp>
+#include <backends/Decoder.hpp>
 #include "Logger.hpp"
 #include <spdlog/spdlog.h>
 #include "error/CxException.hpp"
@@ -16,8 +17,10 @@ extern "C" {
 
 namespace nelux {
 
-BatchDecoder::BatchDecoder(const Config& config)
-    : config_(config)
+BatchDecoder::BatchDecoder(const Config& config, PacketPalette& palette)
+    : config_(config),
+      converter_(std::make_unique<conversion::cpu::AutoToRGBConverter>()),
+      palette_(palette)
 {
     // copyFrameToOutput converts to RGB24 and memcpys config_.height * width*3
     // bytes per position. A channels value other than 3 would make the output
@@ -29,6 +32,7 @@ BatchDecoder::BatchDecoder(const Config& config)
         throw std::runtime_error(
             "BatchDecoder: only 3-channel (RGB24) output is supported, got " +
             std::to_string(config_.channels) + " channels");
+    converter_->setFixedOutput(config_.width, config_.height, /*eightBit=*/true);
 
     NELUX_DEBUG("BatchDecoder created: {}x{}x{}, dtype={}, device={}",
                 config_.width, config_.height, config_.channels,
@@ -36,11 +40,7 @@ BatchDecoder::BatchDecoder(const Config& config)
                 config_.device.is_cuda() ? "cuda:" + std::to_string(config_.device.index()) : std::string("cpu"));
 }
 
-BatchDecoder::~BatchDecoder()
-{
-    if (copySws_)
-        sws_freeContext(copySws_);
-}
+BatchDecoder::~BatchDecoder() = default;
 
 int64_t BatchDecoder::frameOrdinalFromPts(
     int64_t pts,
@@ -113,6 +113,7 @@ bool BatchDecoder::rewindToStreamStart(
                                   : (haveStart ? stream->start_time : 0);
     const int64_t attempts[] = {floor_ts, fallbackA, fallbackB};
     int ret = -1;
+    palette_.beforeSeek(fmt_ctx, stream_idx);
     for (size_t i = 0; i < std::size(attempts) && ret < 0; ++i) {
         bool duplicate = false;
         for (size_t j = 0; j < i; ++j)
@@ -190,7 +191,7 @@ bool BatchDecoder::resolvePtsOrigin(
     int64_t packetsRead = 0;
     while (!found && videoPacketsRead < PROBE_PACKET_LIMIT &&
            packetsRead < PROBE_TOTAL_PACKET_LIMIT &&
-           av_read_frame(fmt_ctx, pkt) >= 0) {
+           palette_.read(fmt_ctx, pkt, stream_idx) >= 0) {
         ++packetsRead;
         if (pkt->stream_index == stream_idx) {
             ++videoPacketsRead;
@@ -245,6 +246,7 @@ void BatchDecoder::seekToFrame(
         ptsOrigin_ + static_cast<int64_t>(target_time / av_q2d(stream->time_base));
 
     // Seek to nearest keyframe before target
+    palette_.beforeSeek(fmt_ctx, stream_idx);
     int ret = av_seek_frame(fmt_ctx, stream_idx, target_pts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
         NELUX_WARN("Seek failed for frame {}, error code: {}", target_frame, ret);
@@ -278,7 +280,7 @@ bool BatchDecoder::decodeUntilFrame(
     AVStream* stream = fmt_ctx->streams[stream_idx];
     
     // Decode frames until we reach target
-    while (av_read_frame(fmt_ctx, pkt) >= 0) {
+    while (palette_.read(fmt_ctx, pkt, stream_idx) >= 0) {
         if (pkt->stream_index == stream_idx) {
             int ret = avcodec_send_packet(codec_ctx, pkt);
             if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
@@ -346,18 +348,16 @@ bool BatchDecoder::decodeUntilFrame(
 void BatchDecoder::copyFrameToOutput(
     AVFrame* frame,
     nelux::Tensor& output,
-    const std::vector<size_t>& positions,
-    SwsContext* sws_ctx)
+    const std::vector<size_t>& positions)
 {
-    copyFrameToOutput(frame, output, positions.data(), positions.size(), sws_ctx);
+    copyFrameToOutput(frame, output, positions.data(), positions.size());
 }
 
 void BatchDecoder::copyFrameToOutput(
     AVFrame* frame,
     nelux::Tensor& output,
     const size_t* positions,
-    size_t count,
-    SwsContext* sws_ctx)
+    size_t count)
 {
     NELUX_TRACE("Copying frame to {} positions", count);
 
@@ -368,68 +368,6 @@ void BatchDecoder::copyFrameToOutput(
                    frame->width, frame->height, config_.width, config_.height);
     }
 
-    // Convert to RGB24 at OUTPUT (config_) dimensions. The scaling context and
-    // the destination buffer are cached across frames — building an SwsContext
-    // and allocating the buffer per frame previously dominated batch decode.
-    // Rebuild only when the source geometry/format changes. An explicitly
-    // provided sws_ctx (unused by the current caller) still takes precedence.
-    const int srcFmt = static_cast<int>(frame->format);
-    const int srcCs = static_cast<int>(frame->colorspace);
-    AVColorRange srcRangeEnum = frame->color_range;
-    if (srcRangeEnum == AVCOL_RANGE_UNSPECIFIED)
-        srcRangeEnum = AVCOL_RANGE_MPEG;
-    const int srcRangeKey = static_cast<int>(srcRangeEnum);
-
-    if (!sws_ctx &&
-        (!copySws_ || copySwsSrcW_ != frame->width ||
-         copySwsSrcH_ != frame->height || copySwsSrcFmt_ != srcFmt ||
-         copySwsSrcCs_ != srcCs || copySwsSrcRange_ != srcRangeKey ||
-         copySwsDstW_ != config_.width || copySwsDstH_ != config_.height)) {
-        if (copySws_) {
-            sws_freeContext(copySws_);
-            copySws_ = nullptr;
-        }
-        // Keys are invalidated up front: if configuration below throws, the
-        // half-built context must not be reachable through a stale-key cache hit
-        // on a later call.
-        copySwsSrcW_ = copySwsSrcH_ = copySwsSrcFmt_ = -1;
-        copySwsSrcCs_ = copySwsSrcRange_ = -1;
-        copySwsDstW_ = copySwsDstH_ = -1;
-        copySws_ = sws_getContext(
-            frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-            config_.width, config_.height, AV_PIX_FMT_RGB24,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!copySws_)
-            throw std::runtime_error("Failed to create SwsContext");
-
-        // Propagate the frame's colour matrix / range. Without this the context
-        // keeps swscale's SWS_CS_DEFAULT (== ITU601) coefficients, so a bt709
-        // clip came out of the batch API mis-coloured by up to 40/255 while the
-        // iterate path on the same reader was byte-exact against ffmpeg.
-        // swsSourceMatrix is shared with conversion/cpu/AutoToRGB.hpp so the two
-        // paths cannot drift; the RGB destination is always full range.
-        const int* srcCoeffs = nelux::conversion::cpu::swsSourceMatrix(
-            static_cast<AVPixelFormat>(frame->format), frame->colorspace, AVCOL_SPC_BT709);
-        const int* dstCoeffs = sws_getCoefficients(AVCOL_SPC_BT709);
-        const int srcRange = (srcRangeEnum == AVCOL_RANGE_JPEG) ? 1 : 0;
-
-        int ok = sws_setColorspaceDetails(copySws_, srcCoeffs, srcRange, dstCoeffs,
-                                          1, 0, 1 << 16, 1 << 16);
-        if (ok < 0)
-            throw std::runtime_error(
-                "BatchDecoder: Failed to configure color space details (error=" +
-                std::to_string(ok) + ", colorspace=" + std::to_string(srcCs) +
-                ", range=" + std::to_string(srcRangeKey) + ")");
-
-        copySwsSrcW_ = frame->width;
-        copySwsSrcH_ = frame->height;
-        copySwsSrcFmt_ = srcFmt;
-        copySwsSrcCs_ = srcCs;
-        copySwsSrcRange_ = srcRangeKey;
-        copySwsDstW_ = config_.width;
-        copySwsDstH_ = config_.height;
-    }
-
     // Scale STRAIGHT into the first requested slice of the output tensor rather
     // than into a scratch buffer that is then memcpy'd out. `output` is a fresh
     // contiguous uint8 [N,H,W,3] tensor, so slice `pos` is one H*rowBytes
@@ -437,32 +375,19 @@ void BatchDecoder::copyFrameToOutput(
     // av_image_alloc(align=1) produced for the old scratch. That removes a full
     // W*H*3 read+write per decoded frame (2.7 MB at 720p, 6.2 MB at 1080p).
     //
-    // libswscale writes exactly rowBytes per row here — verified directly
-    // against the shipped swscale by writing into a canary-filled buffer for
-    // yuv420p/422p/444p/nv12/yuv420p10le sources across a range of geometries
-    // (including odd widths and unaligned destination offsets) and confirming
-    // nothing lands past H*rowBytes. The streaming decode path has always
-    // scaled into an exactly-sized tensor, so this is the same contract, not a
-    // new one. SWS_DST_SLACK is belt-and-braces on top: it bounds an overshoot
-    // at the very end of the allocation. Note it does NOT cover the last row of
-    // a non-final slice, which would spill into the neighbouring slice — that
-    // only matters if the no-overshoot property above ever stops holding.
+    // The slices are filled in decode order, not in slot order, so a store past
+    // the last row would damage a frame that is already finished. swscale does
+    // store past it at some widths (1080, 360, ...); swsScaleIntoRows keeps that
+    // off the tensor. SWS_DST_SLACK only covers the end of the allocation.
     // RGB24, three bytes per pixel — the constructor rejects any other channel
-    // count precisely because this row stride and the AV_PIX_FMT_RGB24
-    // destination above are hard-coded, so the two cannot drift apart.
+    // count precisely because this row stride is hard-coded.
     const int rowBytes = config_.width * 3;
     const size_t frameBytes = static_cast<size_t>(config_.height) * rowBytes;
     uint8_t* out_base = output.data_ptr<uint8_t>();
 
     uint8_t* first = out_base + positions[0] * frameBytes;
 
-    // Through swsScaleIntoRows: for a width that is not a multiple of 8,
-    // swscale's unscaled x86 converters leave each tight row's tail unwritten.
-    SwsContext* use_sws = sws_ctx ? sws_ctx : copySws_;
-    nelux::conversion::cpu::swsScaleIntoRows(
-        use_sws, frame->data, frame->linesize, static_cast<AVPixelFormat>(frame->format),
-        frame->height, AV_PIX_FMT_RGB24, first, config_.width, 3, config_.height,
-        frame->width == config_.width && frame->height == config_.height);
+    converter_->convert(frame, first);
 
     // Duplicate indices in the request share one decode; fan the finished slice
     // out to the remaining positions.
@@ -475,7 +400,6 @@ nelux::Tensor BatchDecoder::decode_batch(
     AVFormatContext* fmt_ctx,
     AVCodecContext* codec_ctx,
     int stream_idx,
-    SwsContext* sws_ctx,
     int64_t total_frames,
     bool position_valid)
 {
@@ -558,6 +482,7 @@ nelux::Tensor BatchDecoder::decode_batch(
                    config_.width, config_.channels});
 
     AVStream* stream = fmt_ctx->streams[stream_idx];
+    converter_->setGrayRange(grayRangeOf(stream));
     double fps = av_q2d(stream->avg_frame_rate.num > 0 ? stream->avg_frame_rate : stream->r_frame_rate);
 
     // Pin the stream's frame-0 timestamp before any ordinal is computed or any
@@ -639,7 +564,7 @@ nelux::Tensor BatchDecoder::decode_batch(
                 const size_t* posPtr = nullptr;
                 size_t posCount = 0;
                 positionsFor(si, &posPtr, &posCount);
-                copyFrameToOutput(frame, output, posPtr, posCount, sws_ctx);
+                copyFrameToOutput(frame, output, posPtr, posCount);
                 continue;
             }
 
@@ -767,7 +692,7 @@ nelux::Tensor BatchDecoder::decode_batch(
                 const size_t* posPtr = nullptr;
                 size_t posCount = 0;
                 positionsFor(si, &posPtr, &posCount);
-                copyFrameToOutput(frame, output, posPtr, posCount, sws_ctx);
+                copyFrameToOutput(frame, output, posPtr, posCount);
             }
 
             // Deliberately not unref'd here: the next target may be satisfied

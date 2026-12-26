@@ -3,8 +3,10 @@
 #include "error/CxException.hpp"
 #include <cpu/AutoToRGB.hpp>
 #include <Frame.hpp>
+#include <PacketPalette.hpp>
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,7 +18,19 @@
 
 namespace nelux
 {
-AVPixelFormat preferSoftwareFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts);
+// The settings every software video decoder is opened with, on whichever path:
+// the pixel format it picks among those offered, and frames cropped exactly.
+void configureSoftwareDecoder(AVCodecContext* ctx, int outputChannels);
+
+// The range of a stream's gray frames when their own flag says nothing, else
+// unspecified: FFmpeg's MagicYUV decoder flags every gray frame as limited, so
+// what counts is the container, and full range when that has none.
+AVColorRange grayRangeOf(const AVStream* stream);
+
+// The decoder that returns the alpha of a VP8/VP9 stream, when RGBA output is
+// requested and the container marks the stream as having one; null otherwise,
+// and when this FFmpeg has no libvpx. FFmpeg's own VP8/VP9 decoders ignore it.
+const AVCodec* alphaDecoderFor(const AVStream* stream, int outputChannels);
 
 
 class BatchDecoder; // Forward declaration
@@ -289,6 +303,9 @@ class Decoder
     virtual int64_t convertTimestamp(double timestamp) const;
 
     double getFrameTimestamp(AVFrame* frame);
+    // Apply the output settings to a converter and pin its output to the size
+    // and depth every buffer here is allocated for.
+    void configureConverter(nelux::conversion::cpu::AutoToRGBConverter& target) const;
     std::vector<MotionVector> extractMotionVectors(const AVFrame* frame) const;
     void setLastMotionVectors(std::vector<MotionVector> vectors);
     void setLastFrameType(const AVFrame* frame);
@@ -428,6 +445,9 @@ class Decoder
 
     void resetTimestampState();
 
+    // Palette of a paletted stream, kept across seeks; reset in setProperties().
+    PacketPalette palette_;
+
     // Batch decoder instance (lazy initialized)
     std::unique_ptr<BatchDecoder> batch_decoder_;
     int64_t cached_frame_count_ = -1;
@@ -497,6 +517,9 @@ class Decoder
         double timestamp = 0.0;
         std::vector<MotionVector> motionVectors;
         char frameType = '?';
+        // Set instead of a buffer when the conversion failed. It is rethrown on
+        // the consumer thread; leaving the worker would end the process.
+        std::exception_ptr error;
     };
     std::map<int64_t, SyncConvertOutEntry> syncConvertOutMap_;
     std::mutex syncConvertWorkMu_;
@@ -525,6 +548,8 @@ class Decoder
     // Validates bufferBytes == nbytes == numel*elem with the (seq,nbytes,gen)
     // stamp; mismatches are freed, never recycled. Memsets on convert error.
     nelux::Tensor tensorFromPooledBuffer(PooledBufferPtr buf);
+    // The frame of a worker's result, or its exception.
+    nelux::Tensor tensorFromEntry(SyncConvertOutEntry entry);
     // Tight frame bytes for the live geometry (W*H*C*elem). Used to size
     // maxInFlight (64MB/frameBytes) and to validate pooled buffers.
     size_t currentFrameBytes() const;

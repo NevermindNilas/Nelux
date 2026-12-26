@@ -318,7 +318,7 @@ PYBIND11_MODULE(_nelux, m)
         .def("metadata", &nelux::AudioDecoder::metadata, py::call_guard<py::gil_scoped_release>())
         .def("close", &nelux::AudioDecoder::close, py::call_guard<py::gil_scoped_release>());
     m.doc() = "nelux – lightspeed video decoding into tensors";
-    m.attr("__version__") = "0.27.1";
+    m.attr("__version__") = "0.28.0";
     m.attr("__torch_abi__") = NELUX_TORCH_ABI;
 
     // Identity of the FFmpeg actually loaded into this process, not the one we
@@ -454,12 +454,14 @@ Args:
         Smaller values lower CPU usage with a corresponding fps drop.
     color_format (str, optional): Output color format. "rgb" (default) returns a
         3-channel HWC RGB frame; "gray" (aliases: "grayscale", "l") returns a
-        single-channel HWC luma frame (shape H×W×1), derived from the source
-        colorspace/range by libswscale (BT.601/709-correct, not a naive channel
-        average); "rgba" returns a 4-channel HWC frame carrying the source alpha
-        plane (ProRes 4444 / 4444 XQ, VP9 or PNG with alpha). ProRes alpha is
-        straight, not premultiplied, and is passed through unchanged; a source
-        without an alpha plane yields a fully opaque one, matching
+        single-channel HWC luma frame (shape H×W×1): a YUV source's own luma
+        expanded to full range, an RGB source weighted with BT.601; "rgba"
+        returns a 4-channel HWC frame carrying the source alpha plane (ProRes
+        4444 / 4444 XQ, PNG, WebP, HEVC with an alpha layer, or VP8/VP9 in
+        WebM/Matroska marked alpha_mode=1). Alpha is straight: ProRes stores it
+        that way, and a frame
+        flagged as premultiplied (OpenEXR) is divided by it. A source without an
+        alpha plane yields a fully opaque one, matching
         ``ffmpeg -pix_fmt rgba``. Both "gray" and "rgba" are CPU-decode only
         (decode_accelerator="cpu"), including batch decoding.
     resize_filter (str, optional): libswscale scaling kernel used for the
@@ -539,6 +541,7 @@ Uses the secondary decoder; does not disturb iteration.)doc")
         .def("get_frame_count", &VideoReader::getFrameCount,
              "Exact decoded frame count. Lazily builds a cached presentation index.")
         .def("_get_approximate_frame_count", &VideoReader::getApproximateFrameCount)
+        .def("_unsupported_matrix", &VideoReader::unsupportedMatrix)
         .def("_get_frame_index", &VideoReader::getFrameIndex)
         .def("_set_frame_index", &VideoReader::setFrameIndex)
         .def("_enable_async_frames", &VideoReader::enableAsyncFrames)
@@ -701,8 +704,8 @@ which is significantly faster than creating a new VideoReader (10-50x speedup).
 
 After reconfiguration:
 - All video properties are updated to reflect the new file
-- The output dtype follows the new file's bit depth (8-bit -> uint8,
-  10/12/16-bit -> uint16, 32-bit -> uint32), unless force_8bit was set
+- The output dtype follows the new file's bit depth (up to 8 bits -> uint8,
+  more, 32-bit float included -> uint16), unless force_8bit was set
 - Frame iterator is reset to the beginning
 - Prefetch buffer is cleared and restarted
 - Any set ranges are cleared
@@ -745,7 +748,9 @@ Example:
                     std::optional<std::string> filters,
                     bool strict, std::optional<int> encode_workers,
                     bool memory_output, py::object destination,
-                    std::optional<std::pair<int, int>> frame_rate)
+                    std::optional<std::pair<int, int>> frame_rate,
+                    std::optional<std::map<std::string, std::string>> decoded_frames,
+                    std::string source_side_data)
                  {
                      // Dispatch `preset` on Python type: int → existing 1..N
                      // mapping table per codec; str → forwarded straight to
@@ -783,7 +788,8 @@ Example:
                          std::move(destination), frame_rate,
                          muxer_options ? std::move(*muxer_options)
                                        : std::map<std::string, std::string>{},
-                         strict, std::move(filters), encode_workers);
+                         strict, std::move(filters), encode_workers,
+                         std::move(decoded_frames), std::move(source_side_data));
                  }),
              py::arg("output_path"), py::arg("codec") = py::none(),
              py::arg("width") = py::none(), py::arg("height") = py::none(),
@@ -800,6 +806,8 @@ Example:
              py::arg("_memory_output") = false,
              py::arg("_destination") = py::none(),
              py::arg("_frame_rate") = py::none(),
+             py::arg("_decoded_frames") = py::none(),
+             py::arg("_source_side_data") = "",
              R"doc(Create a video encoder.
 
 Args:
@@ -818,7 +826,8 @@ Args:
         unless a quality target replaces it: a crf/qp/cq/global_quality key in
         options (except on VP8, whose crf needs the rate as its ceiling), cq on
         libsvtav1, libaom-av1 or VP9, and dnxhd, which picks the DNxHR profile
-        for the pixel format. Those run at the codec's own default rate.
+        for the pixel format. Those run at the codec's own default rate, and
+        so does vc2, which 4 Mb/s ruins.
         0 forces no bit rate at all, like the ffmpeg CLI without ``-b:v``: the
         codec keeps its own default rate control (libx264 and libx265 their
         CRF, mpeg4 its 200 kb/s), and ``options`` can still name one ("b",
@@ -847,10 +856,11 @@ Args:
     pixel_format (str, optional): Output pixel format (e.g., "yuv420p", "nv12",
         "yuv444p", "gray", "gray16le"). Grayscale formats ("gray", "gray16le",
         etc.) are supported natively only by software encoders such as
-        "libx264"/"libx265"; with NVENC codecs the encoder falls back to NV12
-        and emits a warning. A name FFmpeg does not know raises ValueError. A
+        "libx264"/"libx265". A name FFmpeg does not know raises ValueError. A
         format the encoder cannot take falls back to one it can (read the
-        ``pixel_format`` property for the result) unless ``strict=True``.
+        ``pixel_format`` property for the result) unless ``strict=True``: with
+        NVENC codecs to the closest the GPU codes, e.g. p010le for 10-bit
+        4:2:0.
     options (dict[str, str], optional): Extra AVOption key/value pairs forwarded
         to ``avcodec_open2`` as ``av_dict_set(...)`` entries. Applied AFTER the
         built-in options (preset, crf, ...), so entries here override any of
@@ -908,7 +918,8 @@ Args:
         have raises RuntimeError naming it, and a ``pixel_format`` the encoder
         cannot take raises RuntimeError listing the ones it takes, all from
         the constructor. Defaults to False: such keys are ignored with a
-        warning and the pixel format falls back.
+        warning and the pixel format falls back. A colour option (matrix or
+        range) the file cannot carry gives a RuntimeWarning either way.
     encode_workers (int, optional): How many codec contexts may code at once.
         None uses several only for the still-image codecs, which code every
         frame alone. 1 always uses one. 2 or

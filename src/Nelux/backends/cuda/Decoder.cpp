@@ -9,6 +9,7 @@
 
 #include <CudaStream.hpp>
 #include <CudaRuntimeGuard.hpp>
+#include <H264Sps.hpp>
 
 #include <BatchDecoder.hpp>
 #include <Logger.hpp>
@@ -67,7 +68,6 @@ extern void launchNv12ToRgb24Separate(const uint8_t* pY, const uint8_t* pUV,
                                       int nRgbPitch, int nWidth, int nHeight,
                                       int colorSpace, int colorRange,
                                       cudaStream_t stream);
-extern void invalidateColorSpaceMatrixCache(cudaStream_t stream);
 // Separate Y/UV P016 launchers (bitDepth 10/12/16, real UV pointer, no
 // pP016+surfaceHeight*pitch synthesis). Implemented in NV12ToRGB.cu.
 extern void launchP016ToRgb24Separate(const uint8_t* pY, const uint8_t* pUV,
@@ -120,13 +120,16 @@ extern void launchYuv444P16ToRgb48BD(const uint8_t* pY, const uint8_t* pU,
 // Color space constants (match ColorSpaceStandard enum in NV12ToRGB.cu)
 enum ColorSpaceStandard
 {
+    ColorSpaceStandard_GBR = 0,
     ColorSpaceStandard_BT709 = 1,
     ColorSpaceStandard_Unspecified = 2,
     ColorSpaceStandard_FCC = 4,
     ColorSpaceStandard_BT470BG = 5,
     ColorSpaceStandard_BT601 = 6,
     ColorSpaceStandard_SMPTE240M = 7,
-    ColorSpaceStandard_BT2020 = 9
+    ColorSpaceStandard_YCgCo = 8,
+    ColorSpaceStandard_BT2020 = 9,
+    ColorSpaceStandard_Gray = 256
 };
 
 // Color range constants
@@ -178,33 +181,33 @@ extern void launchNv12BatchToBchw(const uint8_t* pY[], const uint8_t* pUV[],
                                   int batchSize, int colorSpace, int colorRange,
                                   float3 mean, float3 invStd, cudaStream_t stream);
 
-// Helper to map FFmpeg color space to our constants
-// FFmpeg AVColorSpace values:
-// AVCOL_SPC_BT709 = 1, AVCOL_SPC_UNSPECIFIED = 2, AVCOL_SPC_FCC = 4,
-// AVCOL_SPC_BT470BG = 5, AVCOL_SPC_SMPTE170M = 6 (same as BT.601),
-// AVCOL_SPC_SMPTE240M = 7, AVCOL_SPC_BT2020_NCL = 9, AVCOL_SPC_BT2020_CL = 10
-static int mapColorSpace(AVColorSpace cs, int width, int height)
+// The conversion constants for resolved tags (see Decoder::resolveColorTags).
+// Untagged video is BT.601 at every size, as on the CPU path and in FFmpeg.
+// swscale has no matrix for the ones not named here and falls back to the same.
+static int mapColorSpace(AVColorSpace space, AVColorPrimaries primaries)
 {
-    switch (cs)
+    switch (space)
     {
+    case AVCOL_SPC_RGB:
+        return ColorSpaceStandard_GBR;
     case AVCOL_SPC_BT709:
         return ColorSpaceStandard_BT709;
     case AVCOL_SPC_FCC:
         return ColorSpaceStandard_FCC;
-    case AVCOL_SPC_BT470BG:
-        return ColorSpaceStandard_BT470BG;
-    case AVCOL_SPC_SMPTE170M: // BT.601 / NTSC
-        return ColorSpaceStandard_BT601;
     case AVCOL_SPC_SMPTE240M:
-        return ColorSpaceStandard_SMPTE240M; // Proper SMPTE 240M matrix
+        return ColorSpaceStandard_SMPTE240M;
+    case AVCOL_SPC_YCGCO:
+        return ColorSpaceStandard_YCgCo;
     case AVCOL_SPC_BT2020_NCL:
     case AVCOL_SPC_BT2020_CL:
         return ColorSpaceStandard_BT2020;
-    case AVCOL_SPC_UNSPECIFIED:
+    case AVCOL_SPC_CHROMA_DERIVED_NCL:
+        // The matrix follows from the primaries.
+        return primaries == AVCOL_PRI_BT709    ? ColorSpaceStandard_BT709
+               : primaries == AVCOL_PRI_BT2020 ? ColorSpaceStandard_BT2020
+                                               : ColorSpaceStandard_BT601;
     default:
-        // Heuristic: HD content (>720p) is typically BT.709
-        return (width > 1280 || height > 720) ? ColorSpaceStandard_BT709
-                                              : ColorSpaceStandard_BT601;
+        return ColorSpaceStandard_BT601;
     }
 }
 
@@ -212,6 +215,61 @@ static int mapColorSpace(AVColorSpace cs, int width, int height)
 static int mapColorRange(AVColorRange cr)
 {
     return (cr == AVCOL_RANGE_JPEG) ? ColorRange_Full : ColorRange_Limited;
+}
+
+static constexpr const char* kSizeChangeMessage =
+    "NVDEC cannot decode a video that changes size or pixel format part way through; "
+    "use decode_accelerator='cpu'";
+
+static AVPixelFormat surfaceFormat(const AVFrame* hwFrame)
+{
+    return reinterpret_cast<const AVHWFramesContext*>(hwFrame->hw_frames_ctx->data)->sw_format;
+}
+
+// The colour tags at the start of a VP8 or VP9 key frame, read as FFmpeg's
+// software decoders read them. False when the packet is not such a frame.
+static bool readVpxColorTags(AVCodecID codec, const uint8_t* data, int size,
+                             AVColorSpace& space, AVColorRange& range)
+{
+    if (size < 11)
+        return false;
+    if (codec == AV_CODEC_ID_VP8)
+    {
+        if (data[0] & 1)
+            return false;
+        // The boolean coder's first two equiprobable bits: color_space, then
+        // clamping_type, which FFmpeg takes for the range.
+        space = AVCOL_SPC_BT470BG;
+        range = (data[10] >= 64 && data[10] < 128) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+        return true;
+    }
+    int position = 0;
+    const auto bits = [&](int count) {
+        int value = 0;
+        for (; count > 0; --count, ++position)
+            value = (value << 1) | ((data[position >> 3] >> (7 - (position & 7))) & 1);
+        return value;
+    };
+    if (bits(2) != 2) // frame marker
+        return false;
+    const int profileLow = bits(1);
+    const int profile = profileLow | (bits(1) << 1);
+    if (profile == 3)
+        bits(1);
+    // show_existing_frame, then frame_type (0 is a key frame)
+    if (bits(1) || bits(1))
+        return false;
+    bits(2); // show_frame, error_resilient_mode
+    if (bits(24) != 0x498342)
+        return false;
+    if (profile >= 2)
+        bits(1); // bit depth
+    static const AVColorSpace spaces[8] = {
+        AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_BT470BG,    AVCOL_SPC_BT709,    AVCOL_SPC_SMPTE170M,
+        AVCOL_SPC_SMPTE240M,   AVCOL_SPC_BT2020_NCL, AVCOL_SPC_RESERVED, AVCOL_SPC_RGB};
+    space = spaces[bits(3)];
+    range = (space == AVCOL_SPC_RGB || bits(1)) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    return true;
 }
 // Thread-local device cache: cudaSetDevice only on change (verified against
 // cudaGetDevice, since other code may have switched the device behind us).
@@ -522,8 +580,11 @@ Decoder::Decoder(Decoder&& other) noexcept
       hwDeviceCtx_(other.hwDeviceCtx_), hwPixFmt_(other.hwPixFmt_),
       rgb24Buffer_(other.rgb24Buffer_), rgb24BufferSize_(other.rgb24BufferSize_),
       hwInitialized_(other.hwInitialized_),
-      rawPassthroughMode_(other.rawPassthroughMode_),
-      rawSwsCtx_(other.rawSwsCtx_), rawSwsFrame_(other.rawSwsFrame_)
+      streamTags_(other.streamTags_), hostFrames_(other.hostFrames_),
+      scaleOnHost_(other.scaleOnHost_),
+      sizeWatch_(std::move(other.sizeWatch_)),
+      hostConverter_(std::move(other.hostConverter_)),
+      hostRgb_(std::move(other.hostRgb_))
 {
     other.stopFrameReleaseWorker();
     other.cudaStream_ = nullptr;
@@ -535,9 +596,7 @@ Decoder::Decoder(Decoder&& other) noexcept
     other.hwDeviceCtx_ = nullptr;
     other.rgb24Buffer_ = nullptr;
     other.hwInitialized_ = false;
-    other.rawPassthroughMode_ = false;
-    other.rawSwsCtx_ = nullptr;
-    other.rawSwsFrame_ = nullptr;
+    other.hostFrames_ = false;
 }
 
 Decoder& Decoder::operator=(Decoder&& other) noexcept
@@ -561,9 +620,12 @@ Decoder& Decoder::operator=(Decoder&& other) noexcept
         rgb24Buffer_ = other.rgb24Buffer_;
         rgb24BufferSize_ = other.rgb24BufferSize_;
         hwInitialized_ = other.hwInitialized_;
-        rawPassthroughMode_ = other.rawPassthroughMode_;
-        rawSwsCtx_ = other.rawSwsCtx_;
-        rawSwsFrame_ = other.rawSwsFrame_;
+        streamTags_ = other.streamTags_;
+        hostFrames_ = other.hostFrames_;
+        scaleOnHost_ = other.scaleOnHost_;
+        sizeWatch_ = std::move(other.sizeWatch_);
+        hostConverter_ = std::move(other.hostConverter_);
+        hostRgb_ = std::move(other.hostRgb_);
 
         other.cudaStream_ = nullptr;
         other.decodeCompleteEvent_ = nullptr;
@@ -574,9 +636,7 @@ Decoder& Decoder::operator=(Decoder&& other) noexcept
         other.hwDeviceCtx_ = nullptr;
         other.rgb24Buffer_ = nullptr;
         other.hwInitialized_ = false;
-        other.rawPassthroughMode_ = false;
-        other.rawSwsCtx_ = nullptr;
-        other.rawSwsFrame_ = nullptr;
+        other.hostFrames_ = false;
     }
     return *this;
 }
@@ -647,6 +707,32 @@ AVPixelFormat Decoder::getHwFormat(AVCodecContext* ctx, const AVPixelFormat* pix
     // This callback is called by FFmpeg to negotiate the output pixel format
     // We want CUDA frames (AV_PIX_FMT_CUDA)
 
+    // cuviddec asks once when it opens, then for every sequence header. After a
+    // change of size, depth or chroma it still hands out the pictures of a decoder
+    // it has just destroyed, and with resize= it keeps the old decoder: both are garbage.
+    // Taking no more CUDA frames marks them for decodeNextFrameSelective.
+    auto& watch = *static_cast<SizeWatch*>(ctx->opaque);
+    // The coded size is what shows a change under resize=, but encoders pad the
+    // same picture differently (x265 codes 720 lines as 720, NVENC as 736), and
+    // cuviddec copes with that. 64 is the largest block they pad to.
+    const auto padded = [](int length) { return FFALIGN(length, 64); };
+    const std::array<int, 4> size{padded(ctx->coded_width), padded(ctx->coded_height), ctx->width,
+                                  ctx->height};
+    if (++watch.calls == 2)
+    {
+        watch.first = size;
+        watch.surface = pix_fmts[1];
+    }
+    // Below 128 pixels a side NVDEC drops the pictures without an error.
+    const bool shrunk = watch.mayShrink && size[0] <= watch.first[0] &&
+                        size[1] <= watch.first[1] &&
+                        std::min(ctx->coded_width, ctx->coded_height) >= 128;
+    if (watch.calls > 2 &&
+        ((size != watch.first && !shrunk) || pix_fmts[1] != watch.surface))
+        watch.changed = true;
+    if (watch.changed)
+        return pix_fmts[1];
+
     for (const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++)
     {
         if (*p == AV_PIX_FMT_CUDA)
@@ -664,17 +750,14 @@ void Decoder::initCodecContextWithHwAccel()
 {
     NELUX_DEBUG("CUDA DECODER: Initializing codec context with hardware acceleration");
 
-    // Reconfigure can switch between rawvideo and cuvid-backed codecs.
-    if (rawSwsFrame_)
-        av_frame_free(&rawSwsFrame_);
-    if (rawSwsCtx_)
-    {
-        sws_freeContext(rawSwsCtx_);
-        rawSwsCtx_ = nullptr;
-    }
-    rawPassthroughMode_ = false;
+    // Reconfigure can switch between software-decoded and cuvid-backed codecs.
+    hostConverter_.reset();
+    hostFrames_ = false;
+    scaleOnHost_ = false;
+    sizeWatch_ = std::make_unique<SizeWatch>();
 
-    AVCodecID codec_id = formatCtx->streams[videoStreamIndex]->codecpar->codec_id;
+    const AVCodecParameters* par = formatCtx->streams[videoStreamIndex]->codecpar;
+    AVCodecID codec_id = par->codec_id;
 
     // Find decoder that supports hardware acceleration
     // Try to find hardware decoder first (e.g., h264_cuvid, hevc_cuvid)
@@ -733,6 +816,29 @@ void Decoder::initCodecContextWithHwAccel()
                           avcodec_get_name(codec_id));
     }
 
+    const bool mpeg12 =
+        codec_id == AV_CODEC_ID_MPEG1VIDEO || codec_id == AV_CODEC_ID_MPEG2VIDEO;
+    if ((codec_id == AV_CODEC_ID_VP8 && ((par->width | par->height) & 1)) ||
+        (mpeg12 && (par->width & 15)))
+    {
+        // CUVID rounds an odd VP8 size down and drops the last column or row,
+        // or fails outright, and leaves the columns of an MPEG-1/2 picture past
+        // its last full macroblock unwritten. Decode those in software and
+        // upload the frames.
+        nelux::Decoder::initCodecContext();
+        hostFrames_ = true;
+        return;
+    }
+
+    initStreamColorTags();
+    if (isMonochromeH264(par) || (streamTags_.gray && codec_id == AV_CODEC_ID_HEVC))
+    {
+        // cuvid has no monochrome surface for these; it fails on the first frame.
+        throw CxException(std::string("NVDEC does not support monochrome ") +
+                          avcodec_get_name(codec_id) +
+                          "; use decode_accelerator='cpu'");
+    }
+
     // If the hardware decoder wasn't found, fail fast so the caller can fall back.
     codec = avcodec_find_decoder_by_name(hw_decoder_name);
     if (!codec)
@@ -762,10 +868,10 @@ void Decoder::initCodecContextWithHwAccel()
         throw CxException("Failed to reference hardware device context");
     }
 
-    // Set the callback for pixel format selection. getHwFormat is a stateless
-    // static (it only scans pix_fmts for AV_PIX_FMT_CUDA), so no instance
-    // pointer needs to be stashed for it.
+    // Set the callback for pixel format selection. It gets the SizeWatch, not
+    // this decoder, so that moving the decoder leaves it valid.
     codecCtx->get_format = getHwFormat;
+    codecCtx->opaque = sizeWatch_.get();
 
     // NVDEC/CUVID decoders already manage decode parallelism internally.
     // Enabling FFmpeg frame threads on top can reorder surface ownership and
@@ -777,14 +883,40 @@ void Decoder::initCodecContextWithHwAccel()
     // not time_base. Leaving it unset can generate/reorder wrong timestamps.
     codecCtx->pkt_timebase = formatCtx->streams[videoStreamIndex]->time_base;
 
-    // Build codec options. cuvid accepts "resize=WxH" for GPU-side scaling.
+    // Build codec options. cuvid accepts "resize=WxH" for GPU-side scaling, but
+    // for the MPEG family its scaler leaves part of the surface unwritten (green
+    // or striped frames), so those decode at the source size and are scaled by
+    // the CPU converter instead.
+    // IndexedDecoder always passes a target, the source's size included.
     AVDictionary* opts = nullptr;
-    if (resizeWidth_ > 0 && resizeHeight_ > 0)
+    const bool resizing = resizeWidth_ > 0 && resizeHeight_ > 0 &&
+                          (resizeWidth_ != par->width || resizeHeight_ != par->height);
+    scaleOnHost_ = resizing &&
+                   (mpeg12 || codec_id == AV_CODEC_ID_MPEG4 || codec_id == AV_CODEC_ID_VC1);
+    if (resizing && !scaleOnHost_)
     {
+        // Even, as cuvid makes its surfaces: at an odd height cuviddec looks for
+        // the chroma planes of a 4:4:4 one in the wrong rows. The conversion
+        // leaves the extra row and column out.
         char resize_str[64];
-        snprintf(resize_str, sizeof(resize_str), "%dx%d", resizeWidth_, resizeHeight_);
+        snprintf(resize_str, sizeof(resize_str), "%dx%d", (resizeWidth_ + 1) & ~1,
+                 (resizeHeight_ + 1) & ~1);
         av_dict_set(&opts, "resize", resize_str, 0);
+        // VP9 and AV1 change size without a new key frame, so cuvid's scaler
+        // follows it, as long as the pictures fit the decoder it opened with.
+        sizeWatch_->mayShrink = codec_id == AV_CODEC_ID_VP9 || codec_id == AV_CODEC_ID_AV1;
         NELUX_INFO("CUDA DECODER: Requesting cuvid GPU-side resize to {}", resize_str);
+    }
+    else if (codec_id != AV_CODEC_ID_H264 && ((par->width | par->height) & 1))
+    {
+        // cuvid stretches an odd-sized picture to the even size of its surface.
+        // (Not in H.264, where only the container can say an odd size: that is
+        // cut from the even picture, see needsHostScale.) A negative crop (top x bottom x left x right) shows the padding column
+        // or row the decoder has anyway, and the picture stays as it is.
+        char crop_str[32];
+        snprintf(crop_str, sizeof(crop_str), "0x%dx0x%d", -(par->height & 1),
+                 -(par->width & 1));
+        av_dict_set(&opts, "crop", crop_str, 0);
     }
 
     // Open the codec
@@ -798,6 +930,145 @@ void Decoder::initCodecContextWithHwAccel()
     }
 
     NELUX_DEBUG("CUDA DECODER: Codec opened with hardware acceleration");
+}
+
+// CUVID reports the tags of its own bitstream parser, not FFmpeg's: nothing for
+// VP8, VP9 and MPEG-1, never the range of AV1, always BT.709 for MPEG-4, and
+// never what only the container says. Work out here what the software decoder
+// would report where the frames cannot tell.
+void Decoder::initStreamColorTags()
+{
+    const AVStream* stream = formatCtx->streams[videoStreamIndex];
+    const AVCodecParameters* par = stream->codecpar;
+    StreamColorTags& tags = streamTags_;
+    tags = StreamColorTags{};
+    tags.space = par->color_space;
+    tags.primaries = par->color_primaries;
+    tags.range = par->color_range;
+    const AVPixFmtDescriptor* desc =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format));
+    tags.gray = desc && desc->nb_components < 3 &&
+                !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL));
+
+    switch (par->codec_id)
+    {
+    case AV_CODEC_ID_HEVC:
+        // The bitstream alone decides; FFmpeg drops the container's tags.
+        tags.liveSpace = tags.liveRange = true;
+        tags.space = AVCOL_SPC_UNSPECIFIED;
+        tags.primaries = AVCOL_PRI_UNSPECIFIED;
+        tags.range = AVCOL_RANGE_MPEG;
+        break;
+    case AV_CODEC_ID_H264:
+        // The container only fills in the fields the bitstream leaves out.
+        tags.liveSpace = tags.liveRange = true;
+        if (const auto sets = h264ParameterSets(par); !sets.empty())
+        {
+            if (sets.front().hasRange)
+                tags.range = sets.front().range;
+            if (sets.front().hasMatrix)
+            {
+                tags.space = sets.front().matrix;
+                tags.primaries = sets.front().primaries;
+            }
+        }
+        break;
+    case AV_CODEC_ID_MPEG1VIDEO:
+    case AV_CODEC_ID_MPEG2VIDEO:
+        tags.liveSpace = true;
+        tags.range = AVCOL_RANGE_MPEG;
+        break;
+    case AV_CODEC_ID_VC1:
+        tags.liveSpace = true;
+        break;
+    case AV_CODEC_ID_AV1:
+        tags.liveSpace = true;
+        // The sequence header always states the range, and the container may
+        // contradict it. MP4 and Matroska carry that header (after av1C's four
+        // bytes); elsewhere codecpar already has the bitstream's value.
+        if (par->extradata_size > 4 && par->extradata[0] == 0x81)
+        {
+            AVCodecParserContext* parser = av_parser_init(AV_CODEC_ID_AV1);
+            AVCodecContext* parsed = avcodec_alloc_context3(nullptr);
+            if (parser && parsed)
+            {
+                uint8_t* out = nullptr;
+                int outSize = 0;
+                av_parser_parse2(parser, parsed, &out, &outSize, par->extradata + 4,
+                                 par->extradata_size - 4, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+                if (parsed->color_range != AVCOL_RANGE_UNSPECIFIED)
+                    tags.range = parsed->color_range;
+            }
+            avcodec_free_context(&parsed);
+            av_parser_close(parser);
+        }
+        break;
+    case AV_CODEC_ID_VP8:
+    case AV_CODEC_ID_VP9:
+    {
+        // The decoders ignore the container's tags, but codecpar may hold
+        // them. If it claims anything, ask the first key frame. VP8 is BT.601
+        // by definition, so there only the range can be in doubt.
+        if (par->codec_id == AV_CODEC_ID_VP8)
+            tags.space = AVCOL_SPC_BT470BG;
+        if (tags.range == AVCOL_RANGE_UNSPECIFIED &&
+            (par->codec_id == AV_CODEC_ID_VP8 || tags.space == AVCOL_SPC_UNSPECIFIED))
+            break;
+        // Only in a plain file: on a pipe, a file descriptor (fd:) or behind a
+        // cache a second reader takes the data from the first, and a server may
+        // not answer it. A FIFO is a file that cannot seek.
+        const char* protocol = avio_find_protocol_name(formatCtx->url);
+        if (!formatCtx->pb || !(formatCtx->pb->seekable & AVIO_SEEKABLE_NORMAL) || !protocol ||
+            std::strcmp(protocol, "file") != 0)
+            break;
+        AVFormatContext* raw = nullptr;
+        if (avformat_open_input(&raw, formatCtx->url, formatCtx->iformat, nullptr) < 0)
+            break;
+        AVFormatContextPtr probe(raw);
+        AVPacketPtr packet(av_packet_alloc());
+        while (packet && av_read_frame(probe.get(), packet.get()) >= 0)
+        {
+            if (packet->stream_index == videoStreamIndex)
+            {
+                readVpxColorTags(par->codec_id, packet->data, packet->size, tags.space,
+                                 tags.range);
+                break;
+            }
+            av_packet_unref(packet.get());
+        }
+        break;
+    }
+    default: // MPEG-4: codecpar
+        break;
+    }
+}
+
+void Decoder::resolveColorTags(const AVFrame* hwFrame, AVColorSpace& space,
+                               AVColorPrimaries& primaries, AVColorRange& range) const
+{
+    const StreamColorTags& tags = streamTags_;
+    space = hwFrame->colorspace;
+    primaries = hwFrame->color_primaries;
+    range = hwFrame->color_range;
+
+    // CUVID says 0 (AVCOL_SPC_RGB) both for "G, B, R planes", which only a
+    // 4:4:4 surface can be, and for "no description".
+    bool planar444 = false;
+    if (space == AVCOL_SPC_RGB)
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(surfaceFormat(hwFrame));
+        planar444 = desc && desc->log2_chroma_w == 0 && desc->log2_chroma_h == 0;
+    }
+    const bool described = tags.liveSpace && space != AVCOL_SPC_UNSPECIFIED &&
+                           (space != AVCOL_SPC_RGB || planar444);
+    if (!described)
+    {
+        space = tags.space == AVCOL_SPC_RGB ? AVCOL_SPC_UNSPECIFIED : tags.space;
+        primaries = tags.primaries;
+    }
+    // "Limited" is also what CUVID says when the bitstream says nothing.
+    if (!tags.liveRange || (!described && range != AVCOL_RANGE_JPEG))
+        range = tags.range;
 }
 
 void Decoder::initRawPassthrough()
@@ -841,7 +1112,7 @@ void Decoder::initRawPassthrough()
         throw CxException(std::string("Failed to open rawvideo codec: ") + errbuf);
     }
 
-    rawPassthroughMode_ = true;
+    hostFrames_ = true;
 
     // No hwframe pool needed: the consumer thread (decodeNextFrame /
     // decodeNextFrameML) converts to RGB24 and uploads it directly. This avoids
@@ -851,82 +1122,69 @@ void Decoder::initRawPassthrough()
 
 int Decoder::outputElemSize() const
 {
-    if (force_8bit || properties.bitDepth <= 8)
-        return 1;
-    // Mirror VideoReader::findTypeFromBitDepth()'s switch over the depths that
-    // map to uint16. Anything else it accepts (depth 32 -> kUInt32) or rejects
-    // has no matching kernel here, and guessing 2 would size the copy against a
-    // destination whose rows are a different width.
-    if (properties.bitDepth == 10 || properties.bitDepth == 12 ||
-        properties.bitDepth == 16)
-        return 2;
-    throw CxException("CUDA DECODER: no supported RGB output size for a " +
-                      std::to_string(properties.bitDepth) +
-                      "-bit source; decode this file with "
-                      "decode_accelerator='cpu' or force_8bit=True");
+    // VideoReader's rule for the tensor dtype: uint8 up to 8 bits, else uint16.
+    return force_8bit || properties.bitDepth <= 8 ? 1 : 2;
 }
 
-void Decoder::transferAndConvertRawFrame(AVFrame* frame, void* outputBuffer,
-                                         int outputPitch, int elemSize)
+bool Decoder::needsHostScale(const AVFrame* hwFrame) const
 {
-    if (!rawPassthroughMode_ || !frame || !outputBuffer)
-        throw CxException("CUDA DECODER: Invalid rawvideo conversion request");
+    // A stream of another size than its container says also ends up here.
+    if (scaleOnHost_ || hwFrame->width < properties.width || hwFrame->height < properties.height)
+        return true;
+    // More than the picture is padding, which the converters leave out: a
+    // column or row beside an odd size, and in H.264 the rest of a macroblock.
+    // Some cameras write 1088 lines without a crop and say 1080 in the
+    // container; libavcodec's decoder cuts those by the same rule.
+    const int step = codecCtx->codec_id == AV_CODEC_ID_H264 ? 16 : 2;
+    return FFALIGN(hwFrame->width, step) != FFALIGN(properties.width, step) ||
+           FFALIGN(hwFrame->height, step) != FFALIGN(properties.height, step);
+}
 
-    const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(frame->format);
-    const int srcWidth = frame->width;
-    const int srcHeight = frame->height;
+void Decoder::convertHostFrame(Frame& frame, void* outputBuffer, int outputPitch,
+                               int elemSize)
+{
+    AVFrame* source = frame.get();
     const int width = properties.width;
     const int height = properties.height;
-    // 16-bit destinations take RGB48LE, the same packed layout the CPU decode
-    // path produces for a uint16 tensor.
-    const AVPixelFormat dstFmt = (elemSize == 2) ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24;
     const int rowBytes = width * 3 * elemSize;
-    AVFrame* rgbFrame = frame;
+    const uint8_t* rgb = source->data[0];
+    int rgbPitch = source->linesize[0];
 
-    if (srcFmt != dstFmt || srcWidth != width || srcHeight != height)
+    // 16-bit destinations take RGB48LE, the same packed layout the CPU decode
+    // path produces for a uint16 tensor. A source already in the output's
+    // layout is uploaded as it is.
+    const AVPixelFormat dstFmt = (elemSize == 2) ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24;
+    if (source->format != dstFmt || source->width != width || source->height != height)
     {
-        SwsContext* sws = sws_getCachedContext(
-            rawSwsCtx_, srcWidth, srcHeight, srcFmt, width, height, dstFmt,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws)
-            throw CxException("CUDA DECODER: sws_getCachedContext failed for rawvideo");
-        rawSwsCtx_ = sws;
-
-        if (!rawSwsFrame_ || rawSwsFrame_->width != width ||
-            rawSwsFrame_->height != height || rawSwsFrame_->format != dstFmt)
-        {
-            av_frame_free(&rawSwsFrame_);
-            rawSwsFrame_ = av_frame_alloc();
-            if (!rawSwsFrame_)
-                throw CxException("CUDA DECODER: av_frame_alloc failed for rawvideo");
-            rawSwsFrame_->format = dstFmt;
-            rawSwsFrame_->width = width;
-            rawSwsFrame_->height = height;
-            if (av_frame_get_buffer(rawSwsFrame_, 0) < 0)
-            {
-                av_frame_free(&rawSwsFrame_);
-                throw CxException("CUDA DECODER: av_frame_get_buffer failed for rawvideo");
-            }
-        }
-        if (av_frame_make_writable(rawSwsFrame_) < 0 ||
-            sws_scale(rawSwsCtx_, frame->data, frame->linesize, 0, srcHeight,
-                      rawSwsFrame_->data, rawSwsFrame_->linesize) != height)
-            throw CxException("CUDA DECODER: Rawvideo conversion failed");
-        rgbFrame = rawSwsFrame_;
+        // The CPU path's converter, so tags, ranges, gray and odd widths come
+        // out the same on both.
+        if (!hostConverter_)
+            hostConverter_ = std::make_unique<nelux::conversion::cpu::AutoToRGBConverter>();
+        hostConverter_->setFixedOutput(width, height, elemSize == 1);
+        // Slack for swscale's SIMD stores past the last pixel.
+        const size_t needed = static_cast<size_t>(rowBytes) * height + 128;
+        if (hostRgb_.size() < needed)
+            hostRgb_.resize(needed);
+        hostConverter_->convert(frame, hostRgb_.data());
+        rgb = hostRgb_.data();
+        rgbPitch = rowBytes;
     }
 
-    const int rgbPitch = outputPitch > 0 ? outputPitch : rowBytes;
+    // Pageable memory is staged before the call returns, so hostRgb_ may be
+    // reused for the next frame at once.
     cudaError_t err = cudaMemcpy2DAsync(
-        outputBuffer, rgbPitch, rgbFrame->data[0], rgbFrame->linesize[0],
+        outputBuffer, outputPitch > 0 ? outputPitch : rowBytes, rgb, rgbPitch,
         rowBytes, height, cudaMemcpyHostToDevice, cudaStream_);
     if (err != cudaSuccess)
-        throw CxException(std::string("CUDA DECODER: Rawvideo upload failed: ") +
+        throw CxException(std::string("CUDA DECODER: Host frame upload failed: ") +
                           cudaGetErrorString(err));
 }
 
-void Decoder::transferAndConvertFrame(AVFrame* hwFrame, void* outputBuffer,
+void Decoder::transferAndConvertFrame(Frame& frame, void* outputBuffer,
                                       int outputPitch, int elemSize)
 {
+    AVFrame* hwFrame = frame.get();
+
     // Input validation
     if (!hwFrame)
     {
@@ -948,9 +1206,9 @@ void Decoder::transferAndConvertFrame(AVFrame* hwFrame, void* outputBuffer,
 
     if (hwFrame->format != AV_PIX_FMT_CUDA)
     {
-        if (rawPassthroughMode_)
+        if (hostFrames_)
         {
-            transferAndConvertRawFrame(hwFrame, outputBuffer, outputPitch, elemSize);
+            convertHostFrame(frame, outputBuffer, outputPitch, elemSize);
             return;
         }
         throw CxException(
@@ -963,20 +1221,49 @@ void Decoder::transferAndConvertFrame(AVFrame* hwFrame, void* outputBuffer,
         throw CxException("CUDA DECODER: Missing hardware frames context");
     }
 
-    int width = hwFrame->width;
-    int height = hwFrame->height;
+    AVColorSpace space;
+    AVColorPrimaries primaries;
+    AVColorRange range;
+    resolveColorTags(hwFrame, space, primaries, range);
+
+    if (needsHostScale(hwFrame))
+    {
+        Frame host;
+        if (av_hwframe_transfer_data(host.get(), hwFrame, 0) < 0)
+            throw CxException("CUDA DECODER: Surface download for scaling failed");
+        // An odd-sized picture has a padding column or row on its surface.
+        const AVCodecParameters* par = formatCtx->streams[videoStreamIndex]->codecpar;
+        if (host.get()->width == par->width + 1)
+            host.get()->width = par->width;
+        if (host.get()->height == par->height + 1)
+            host.get()->height = par->height;
+        host.get()->colorspace = space;
+        host.get()->color_primaries = primaries;
+        host.get()->color_range = range;
+        convertHostFrame(host, outputBuffer, outputPitch, elemSize);
+        return;
+    }
+
+    // The output's size, not the surface's. NVDEC's surfaces are even-sized,
+    // so an odd-sized picture comes with a row or column more;
+    // converted whole, the extra row landed past the caller's frame and the
+    // extra column skewed every row.
+    const int width = properties.width;
+    const int height = properties.height;
 
     // Output RGB buffer pitch in BYTES (3 channels of elemSize bytes each,
     // contiguous or aligned).
     int rgbPitch = (outputPitch > 0) ? outputPitch : (width * 3 * elemSize);
 
-    // Determine color space and range from frame metadata
-    int colorSpace = mapColorSpace(hwFrame->colorspace, width, height);
-    int colorRange = mapColorRange(hwFrame->color_range);
+    int colorSpace = streamTags_.gray ? static_cast<int>(ColorSpaceStandard_Gray)
+                                      : mapColorSpace(space, primaries);
+    // Untagged gray and YCgCo are full range, as on the CPU path (swsSourceRange).
+    int colorRange = mapColorRange(range);
+    if (range == AVCOL_RANGE_UNSPECIFIED && (streamTags_.gray || space == AVCOL_SPC_YCGCO))
+        colorRange = ColorRange_Full;
 
-    // Get the software format from hw_frames_ctx to determine actual pixel format
-    AVHWFramesContext* hwFramesCtx = (AVHWFramesContext*)hwFrame->hw_frames_ctx->data;
-    AVPixelFormat swFormat = hwFramesCtx->sw_format;
+    // Actual pixel format of the surface
+    const AVPixelFormat swFormat = surfaceFormat(hwFrame);
 
     NELUX_TRACE("CUDA DECODER: Converting frame, sw_format={}, colorspace={}, range={}",
                 av_get_pix_fmt_name(swFormat), colorSpace,
@@ -1153,6 +1440,8 @@ std::optional<Frame> Decoder::acquireDecodedFrame(double* frame_timestamp,
 
     if (frameQueue.empty())
     {
+        if (sizeWatch_->changed)
+            throw CxException(kSizeChangeMessage);
         // The producer is the base class's decodingLoop, so a mid-stream
         // decode failure latches there and must surface here rather than
         // reading as a clean end of stream.
@@ -1164,17 +1453,6 @@ std::optional<Frame> Decoder::acquireDecodedFrame(double* frame_timestamp,
     frameQueue.pop();
     producerBlocked_.store(true, std::memory_order_release);
     lock.unlock();
-    // NVDEC's 4:2:0 surfaces are even-sized, and FFmpeg can hand the frame
-    // out at the surface's size: an odd-sized VP8 or VP9 picture came with a
-    // row or column more. The conversion wrote the extra row past the
-    // caller's frame (into the next one of a decode_batch, or past the
-    // tensor), and the extra column skewed every row. Nothing larger than
-    // the output is converted.
-    if (AVFrame* f = frame.get(); f->format == AV_PIX_FMT_CUDA)
-    {
-        f->width = std::min(f->width, properties.width);
-        f->height = std::min(f->height, properties.height);
-    }
     // Entry ordering is now event-based (waitForProducer records cuvidDone on
     // the producer stream and makes cudaStream_ wait on it — no CPU sync).
     // The old cudaDeviceSynchronize-at-entry is removed; see waitForProducer.
@@ -1381,12 +1659,12 @@ bool Decoder::decodeNextFrameSelective(void* buffer,
     ensureCudaDeviceOnThread(cudaDeviceIndex_);
     // Convert and transfer the frame
     // For hardware frames, we use our GPU-side conversion
-    if (frame.get()->format == AV_PIX_FMT_CUDA || rawPassthroughMode_)
+    if (frame.get()->format == AV_PIX_FMT_CUDA || hostFrames_)
     {
         // Use intermediate aligned buffer to ensure kernel works correctly
         // and to support writing to unaligned host memory (CPU tensor)
-        int width = rawPassthroughMode_ ? properties.width : frame.get()->width;
-        int height = rawPassthroughMode_ ? properties.height : frame.get()->height;
+        const int width = properties.width;
+        const int height = properties.height;
         // Row size follows the destination element size: a >8-bit source (unless
         // force_8bit) is delivered as RGB48LE into a uint16 tensor, so every
         // pitch and copy extent below is 3 * elemSize bytes per pixel. Sizing
@@ -1395,14 +1673,14 @@ bool Decoder::decodeNextFrameSelective(void* buffer,
         const int elemSize = outputElemSize();
         const int rowBytes = width * 3 * elemSize;
         const bool outputOnDevice = isDeviceAccessiblePointer(buffer);
-        if (!rawPassthroughMode_ && outputOnDevice)
+        if (!hostFrames_ && outputOnDevice)
         {
             // Direct-to-tensor fast path: device-accessible + contiguous
             // (pitch == rowBytes, which holds for VideoReader's HWC tensor).
             // Pass the tensor straight to the conversion kernel — no
             // rgb24Buffer_ staging, no D2D in Nsight (verify kernel dst == tensor).
             waitForProducer(frame.get());
-            transferAndConvertFrame(frame.get(), buffer, rowBytes, elemSize);
+            transferAndConvertFrame(frame, buffer, rowBytes, elemSize);
             // Keep the surface alive through conversion; releaseDecodedFrame
             // waits on the completion event before returning it to CUVID.
             releaseDecodedFrame(frame);
@@ -1420,13 +1698,13 @@ bool Decoder::decodeNextFrameSelective(void* buffer,
         }
         // Wait for cuvid's producer stream before reading the decode surface
         // (event-based, no CPU sync; skipped when SKIP_ENTRY_SYNC=1).
-        if (!rawPassthroughMode_)
+        if (!hostFrames_)
             waitForProducer(frame.get());
         // 1. Convert to aligned GPU buffer
-        transferAndConvertFrame(frame.get(), rgb24Buffer_, alignedPitch, elemSize);
+        transferAndConvertFrame(frame, rgb24Buffer_, alignedPitch, elemSize);
         if (outputOnDevice)
         {
-            // Staged device fallback (raw passthrough or pitched layouts):
+            // Staged device fallback (software-decoded or pitched layouts):
             // one D2D chain, completed before the decode surface is released.
             cudaError_t copy_err = cudaMemcpy2DAsync(
                 buffer, rowBytes, rgb24Buffer_, alignedPitch, rowBytes, height,
@@ -1470,8 +1748,9 @@ bool Decoder::decodeNextFrameSelective(void* buffer,
     {
         // Do not attempt CPU conversion into a CUDA buffer.
         // Surface an error so the caller can fall back to a CPU decoder safely.
-        throw CxException("CUDA DECODER: Received non-CUDA frame. NVDEC not available "
-                          "for this stream.");
+        av_frame_unref(frame.get());
+        releaseProducer();
+        throw CxException(kSizeChangeMessage);
     }
 
     releaseDecodedFrame(frame);
@@ -1509,6 +1788,7 @@ bool Decoder::seek(double timestamp)
     }
 
     avcodec_flush_buffers(codecCtx.get());
+    sizeWatch_->changed = false;
     NELUX_TRACE("CUDA DECODER: Seek successful, codec buffers flushed");
 
     // A successful seek rebuilds the decoder's state from a keyframe, so a
@@ -1563,17 +1843,8 @@ void Decoder::close()
         rgb24BufferSize_ = 0;
     }
 
-    // Release rawvideo-passthrough resources.
-    if (rawSwsFrame_)
-    {
-        av_frame_free(&rawSwsFrame_);
-    }
-    if (rawSwsCtx_)
-    {
-        sws_freeContext(rawSwsCtx_);
-        rawSwsCtx_ = nullptr;
-    }
-    rawPassthroughMode_ = false;
+    hostConverter_.reset();
+    hostFrames_ = false;
 
     // Release hardware device context
     if (hwDeviceCtx_)
@@ -1606,7 +1877,6 @@ void Decoder::close()
     // Destroy CUDA stream
     if (cudaStream_)
     {
-        invalidateColorSpaceMatrixCache(cudaStream_);
         cudaStreamDestroy(cudaStream_);
         cudaStream_ = nullptr;
     }
@@ -1667,11 +1937,12 @@ void Decoder::setMLOutputMode(bool enable, const float meanRGB[3],
     if (enable && meanRGB && stdRGB)
     {
         // Pre-compute normalization constants
-        // mean_cuda = mean / 255.0
+        // The kernels compute rgb * invStd - mean:
+        // mean_cuda = mean / std
         // invStd_cuda = 1.0 / (std * 255.0)
-        mlMean_.x = meanRGB[0] / 255.0f;
-        mlMean_.y = meanRGB[1] / 255.0f;
-        mlMean_.z = meanRGB[2] / 255.0f;
+        mlMean_.x = meanRGB[0] / stdRGB[0];
+        mlMean_.y = meanRGB[1] / stdRGB[1];
+        mlMean_.z = meanRGB[2] / stdRGB[2];
 
         mlInvStd_.x = 1.0f / (stdRGB[0] * 255.0f);
         mlInvStd_.y = 1.0f / (stdRGB[1] * 255.0f);
@@ -1721,10 +1992,10 @@ bool Decoder::decodeNextFrameML(void* buffer, double* frame_timestamp)
     ensureCudaDeviceOnThread(cudaDeviceIndex_);
     // Convert and transfer the frame using unified two-step approach
     // (staging retained for the ML two-step by design).
-    if (frame.get()->format == AV_PIX_FMT_CUDA || rawPassthroughMode_)
+    if (frame.get()->format == AV_PIX_FMT_CUDA || hostFrames_)
     {
         // Event-based producer ordering, no CPU sync.
-        if (!rawPassthroughMode_)
+        if (!hostFrames_)
             waitForProducer(frame.get());
 
         // Unified two-step conversion for ALL formats:
@@ -1740,16 +2011,14 @@ bool Decoder::decodeNextFrameML(void* buffer, double* frame_timestamp)
         AVPixelFormat swFormat = AV_PIX_FMT_NONE;
         if (frame.get()->format == AV_PIX_FMT_CUDA)
         {
-            AVHWFramesContext* hwFramesCtx =
-                (AVHWFramesContext*)frame.get()->hw_frames_ctx->data;
-            swFormat = hwFramesCtx->sw_format;
+            swFormat = surfaceFormat(frame.get());
         }
 
         // RGBA32 Path for NV12 (Fixes alignment stripes)
-        if (swFormat == AV_PIX_FMT_NV12)
+        if (swFormat == AV_PIX_FMT_NV12 && !streamTags_.gray && !needsHostScale(frame.get()))
         {
-            int width = frame.get()->width;
-            int height = frame.get()->height;
+            int width = properties.width;
+            int height = properties.height;
             int rgbaPitch = width * 4; // Always 256-byte aligned for 1920 (7680)
             size_t rgbaSize = rgbaPitch * height;
 
@@ -1761,8 +2030,12 @@ bool Decoder::decodeNextFrameML(void* buffer, double* frame_timestamp)
             int yPitch = frame.get()->linesize[0];
             int uvPitch = frame.get()->linesize[1];
 
-            int colorSpace = mapColorSpace(frame.get()->colorspace, width, height);
-            int colorRange = mapColorRange(frame.get()->color_range);
+            AVColorSpace space;
+            AVColorPrimaries primaries;
+            AVColorRange range;
+            resolveColorTags(frame.get(), space, primaries, range);
+            int colorSpace = mapColorSpace(space, primaries);
+            int colorRange = mapColorRange(range);
 
             launchNv12ToRgba32Separate(
                 yPlane, uvPlane, yPitch, uvPitch, static_cast<uint8_t*>(rgb24Buffer_),
@@ -1792,8 +2065,8 @@ bool Decoder::decodeNextFrameML(void* buffer, double* frame_timestamp)
         else
         {
             // Legacy/Fallback Path for P010, P016 etc.
-            int width = rawPassthroughMode_ ? properties.width : frame.get()->width;
-            int height = rawPassthroughMode_ ? properties.height : frame.get()->height;
+            int width = properties.width;
+            int height = properties.height;
             int rgbPitch = (width * 3 + 255) & ~255;
             size_t rgb24Size = rgbPitch * height;
             { std::lock_guard<std::mutex> _g(cudaDecodeMutex_); ensureRgbBuffer(rgb24Size, "CUDA DECODER: RGB Alloc failed"); }
@@ -1801,7 +2074,7 @@ bool Decoder::decodeNextFrameML(void* buffer, double* frame_timestamp)
             // ML output is always float32/float16 BCHW, produced from an 8-bit
             // RGB24 intermediate whatever the source depth, so this stays at
             // elemSize 1 even for a 10/12/16-bit source.
-            transferAndConvertFrame(frame.get(), rgb24Buffer_, rgbPitch, /*elemSize=*/1);
+            transferAndConvertFrame(frame, rgb24Buffer_, rgbPitch, /*elemSize=*/1);
 
             if (mlUseFP16_)
             {
@@ -2002,7 +2275,7 @@ nelux::Tensor Decoder::decode_batch(const std::vector<int64_t>& indices)
     // for identical resulting state (reconfigure preserves mlOutputMode_, and
     // ML mode only gates decodeNextFrameML, which this path never calls).
     Decoder batchDecoder(cachedFilePath_, numThreads, cudaDeviceIndex_,
-                         resizeWidth_, resizeHeight_);
+                         resizeWidth_, resizeHeight_, requestedVideoStreamIndex_);
     batchDecoder.setForce8Bit(force_8bit);
 
     // Drive the isolated decoder through the same streaming decode+convert path

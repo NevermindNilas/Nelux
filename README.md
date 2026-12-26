@@ -238,6 +238,10 @@ EOF and timestamp rules.
 - **CUDA tensors are converted on the GPU** by kernels that write the same bytes
   as the CPU path, so CPU and CUDA input produce identical files. CHW views and
   padded rows don't need `.contiguous()`.
+- **Colors come back as they went in.** The matrix (BT.709 above 576 lines,
+  BT.601 below or where the file cannot say BT.709), range and tags are set to
+  what readers of the file will use. `options={"colorspace": ...}` overrides
+  them, with a warning if the file cannot carry the choice.
 - **Gray output is lossless.** `pixel_format="gray"`/`"gray16le"` stores values
   exactly, up to 16 bits, which suits depth maps and masks (round-trip through
   `ffv1`).
@@ -402,13 +406,14 @@ I-frames return an empty list, as do decoders that don't export side data
   (`force_8bit=True` clamps to 8-bit). Pass `dimension_order="CHW"` for CHW/NCHW
   views.
 - **`color_format`:** `"rgb"` (default); `"rgba"`, which carries the source alpha
-  plane (ProRes 4444, VP9, PNG); or `"gray"`, BT.601/709-correct luma. RGBA and
-  gray are CPU decode only.
+  plane (ProRes 4444, PNG, HEVC, VP8/VP9 WebM); or `"gray"`, the source's own luma at
+  full range. RGBA and gray are CPU decode only.
 - **A CPU path that matches ffmpeg byte for byte.** It's a pure libswscale
   pipeline, and the output is bit-identical to `ffmpeg -vf format=rgb24` on
   every common YUV/RGB format.
 - **Decoder-side `resize=(W, H)`:** libswscale on the CPU, cuvid's built-in
-  resize on NVDEC. Either way it's a single pass.
+  resize on NVDEC (libswscale there too for MPEG-1/2/4 and VC-1). Either way
+  it's a single pass.
 - **Exact presentation-order indexing**, with batch decoding that minimizes
   seeks and deduplicates frames, plus reusable `FrameIndex` objects and clip
   samplers.
@@ -575,7 +580,7 @@ VideoReader(
 | **Random access** | `vr[i]`, `vr[a:b:c]`, `vr[[...]]`, `frame_at(index or seconds)`, `get_frame_at(i)`, `get_frames_at(indices)`, `get_frame_played_at(s)`, `get_frames_played_at(seconds)` |
 | **Batches** | `get_batch(indices)`, `get_batch_range(start, end, step)`, `decode_batch(indices)` |
 | **Ranges** | `set_range(start, end)`, `set_ranges([...])`, `ranges`, `clear_ranges()`, `iter_segments()`, `current_segment`, `reset()` |
-| **Other** | `reconfigure(source)`, `create_encoder(output_path=None, *, format="mp4")`, `start_prefetch()` / `stop_prefetch()`, `supported_codecs()`, context manager |
+| **Other** | `reconfigure(source)`, `create_encoder(output_path=None, *, format="mp4", **options)`, `start_prefetch()` / `stop_prefetch()`, `supported_codecs()`, context manager |
 
 Slices follow Python's rules: `vr[:-1]` drops the last frame and `vr[::-1]`
 reverses. An index past the end raises `IndexError` rather than clamping.

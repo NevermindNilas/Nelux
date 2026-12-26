@@ -121,7 +121,9 @@ def test_large_writes_arrive_in_pieces_the_stream_may_keep(tmp_path):
     # A 1 MiB AVIO flush reaches the stream as copies of at most 256 KiB, and
     # a stream that keeps them sees them unchanged after later writes.
     frames = _frames(6, 480, 640)
-    options = dict(codec="rawvideo", pixel_format="rgb24")
+    # bgr24: avi has no code for raw rgb24, which read back with red and blue
+    # swapped.
+    options = dict(codec="rawvideo", pixel_format="bgr24")
     path = tmp_path / "ref.avi"
     _encode(str(path), "avi", options, frames)
     keeper = Keeper()

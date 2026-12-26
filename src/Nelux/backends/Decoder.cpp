@@ -304,9 +304,19 @@ static const AVCodec* selectDecoderForId(AVCodecID codec_id)
     return codec;
 }
 
-// Pixel format negotiation for software decoding. Shared with the in-memory
-// image decoder so both pick the same output format.
-AVPixelFormat preferSoftwareFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts)
+const AVCodec* alphaDecoderFor(const AVStream* stream, int outputChannels)
+{
+    const AVCodecID id = stream->codecpar->codec_id;
+    if (outputChannels != 4 || (id != AV_CODEC_ID_VP8 && id != AV_CODEC_ID_VP9))
+        return nullptr;
+    const AVDictionaryEntry* mode = av_dict_get(stream->metadata, "alpha_mode", nullptr, 0);
+    if (!mode || std::strcmp(mode->value, "1") != 0)
+        return nullptr;
+    return avcodec_find_decoder_by_name(id == AV_CODEC_ID_VP8 ? "libvpx" : "libvpx-vp9");
+}
+
+// Pixel format negotiation for software decoding.
+static AVPixelFormat preferSoftwareFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts)
 {
     const enum AVPixelFormat* p;
 
@@ -368,11 +378,34 @@ AVPixelFormat preferSoftwareFormat(AVCodecContext* ctx, const enum AVPixelFormat
     return AV_PIX_FMT_NONE;
 }
 
-// Bit depth of the first component of a pixel format (8 when unknown).
-static int bitDepthFromFormat(int fmt)
+// The same for RGBA output: a format with alpha where the decoder offers one
+// (HEVC with an alpha layer).
+static AVPixelFormat preferAlphaFormat(AVCodecContext* ctx, const enum AVPixelFormat* pix_fmts)
 {
-    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(AVPixelFormat(fmt));
-    return desc ? desc->comp[0].depth : 8;
+    for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; p++)
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+        if (desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA) &&
+            !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
+            return *p;
+    }
+    return preferSoftwareFormat(ctx, pix_fmts);
+}
+
+void configureSoftwareDecoder(AVCodecContext* ctx, int outputChannels)
+{
+    ctx->get_format = outputChannels == 4 ? preferAlphaFormat : preferSoftwareFormat;
+    // Without this libavcodec skips a left crop that would leave the planes
+    // unaligned, and the frame comes out wider than the stream says.
+    ctx->flags |= AV_CODEC_FLAG_UNALIGNED;
+}
+
+AVColorRange grayRangeOf(const AVStream* stream)
+{
+    const AVCodecParameters* par = stream->codecpar;
+    if (par->codec_id != AV_CODEC_ID_MAGICYUV)
+        return AVCOL_RANGE_UNSPECIFIED;
+    return par->color_range == AVCOL_RANGE_UNSPECIFIED ? AVCOL_RANGE_JPEG : par->color_range;
 }
 
 // Fill VideoProperties entirely from the demuxer + codec parameters, without
@@ -493,7 +526,8 @@ void Decoder::extractVideoProperties(AVFormatContext* formatCtx, int vIdx,
 
     // Set pixel format and bit depth (from codec parameters; no decoder needed).
     properties.pixelFormat = AVPixelFormat(vpar->format);
-    properties.bitDepth = bitDepthFromFormat(vpar->format);
+    properties.bitDepth =
+        nelux::conversion::cpu::pixelFormatBitDepth(AVPixelFormat(vpar->format));
 
     // Detect audio stream presence, capture the first audio track's details,
     // and expose every subtitle codec for callers deciding whether to copy or
@@ -615,6 +649,13 @@ void Decoder::extractVideoProperties(AVFormatContext* formatCtx, int vIdx,
 void Decoder::setProperties()
 {
     extractVideoProperties(formatCtx.get(), videoStreamIndex, properties);
+    AVStream* stream = formatCtx->streams[videoStreamIndex];
+    palette_.reset(stream);
+    if (const AVCodec* alphaDecoder = alphaDecoderFor(stream, outChannels_))
+    {
+        properties.codec = alphaDecoder->name;
+        properties.codecLongName = alphaDecoder->long_name ? alphaDecoder->long_name : "";
+    }
 
     // If decoder-side resize is active, report the resized output dims as the
     // canonical width/height. Downstream buffer sizing, converter setup, and
@@ -716,13 +757,7 @@ void Decoder::initialize(const std::string& filePath)
     setProperties();
 
     converter = std::make_unique<nelux::conversion::cpu::AutoToRGBConverter>();
-    converter->setForce8Bit(force_8bit);
-    converter->setOutputChannels(outChannels_);
-    converter->setResizeFilter(resizeFlags_);
-    if (resizeWidth_ > 0 && resizeHeight_ > 0)
-    {
-        converter->setOutputSize(resizeWidth_, resizeHeight_);
-    }
+    configureConverter(*converter);
 
     // Push raw AVFrames from the producer and convert on the consumer thread.
     // Convert is single-threaded (libswscale), so doing it on the producer was
@@ -834,6 +869,7 @@ bool Decoder::rewindToStart()
     syncProduceSeq_ = 0;
     syncConsumeSeq_ = 0;
 
+    palette_.beforeSeek(formatCtx.get(), videoStreamIndex);
     int ret = av_seek_frame(formatCtx.get(), videoStreamIndex, 0,
                             AVSEEK_FLAG_BACKWARD);
     if (ret < 0)
@@ -882,7 +918,9 @@ void Decoder::initCodecContext()
     // For AV1 this prefers a software decoder (libdav1d) over the built-in "av1"
     // decoder's hardware-first path. Shared with extractVideoProperties so the
     // reported `codec` matches the decoder actually opened here.
-    const AVCodec* codec = selectDecoderForId(codec_id);
+    const AVCodec* codec = alphaDecoderFor(formatCtx->streams[videoStreamIndex], outChannels_);
+    if (!codec)
+        codec = selectDecoderForId(codec_id);
     if (codec && codec_id == AV_CODEC_ID_AV1)
     {
         NELUX_INFO("Using {} for AV1 decoding", codec->name);
@@ -989,9 +1027,9 @@ void Decoder::initCodecContext()
     // Allow experimental compliance (needed for some AV1 implementations)
     codecCtx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
 
-    // Set get_format callback to handle pixel format negotiation
-    // This is critical for codecs like AV1 that may try hardware acceleration first
-    codecCtx->get_format = preferSoftwareFormat;
+    // The pixel format negotiation is critical for codecs like AV1 that may try
+    // hardware acceleration first
+    configureSoftwareDecoder(codecCtx.get(), outChannels_);
 
     // Create codec options dictionary
     AVDictionary* opts = nullptr;
@@ -1151,7 +1189,7 @@ nelux::Tensor Decoder::decodeNextFrameTensor(double* frame_timestamp)
                 olk.unlock();
                 syncConvertWorkCv_.notify_all();
                 // Zero-copy wrap on this (consumer/main) thread, not the worker.
-                return tensorFromPooledBuffer(std::move(e.buffer));
+                return tensorFromEntry(std::move(e));
             }
             const bool producer_done =
                 fanoutProducerDone_.load(std::memory_order_acquire);
@@ -1301,11 +1339,7 @@ size_t Decoder::currentFrameBytes() const
 void Decoder::syncConvertWorkerLoop()
 {
     auto local_converter = std::make_unique<nelux::conversion::cpu::AutoToRGBConverter>();
-    local_converter->setForce8Bit(force_8bit);
-    local_converter->setOutputChannels(outChannels_);
-    local_converter->setResizeFilter(resizeFlags_);
-    if (resizeWidth_ > 0 && resizeHeight_ > 0)
-        local_converter->setOutputSize(resizeWidth_, resizeHeight_);
+    configureConverter(*local_converter);
 
     while (true)
     {
@@ -1327,15 +1361,14 @@ void Decoder::syncConvertWorkerLoop()
         // of host RAM per frame. Plain heap/pool ops are cross-thread safe.
         // Recycling through outputBufferPool_ avoids the per-frame 6+MB
         // alloc + zero-init that made the pooled path slower than cw=0.
-        // Uninitialized (no memset on the fast path); memset only on convert
-        // error so a failed frame never exposes stale bytes.
+        // Uninitialized (no memset on the fast path). A failed conversion drops
+        // the buffer and hands its exception to the consumer instead.
         const int elemSize =
             (force_8bit || properties.bitDepth <= 8) ? 1 : 2;
         const size_t nbytes = static_cast<size_t>(properties.width) *
                               static_cast<size_t>(properties.height) * static_cast<size_t>(outChannels_) *
                               static_cast<size_t>(elemSize);
         SyncConvertOutEntry entry;
-        entry.buffer = acquireOutputBuffer(nbytes);
         entry.timestamp = getFrameTimestamp(w.frame.get());
         // MV side-data is only populated when the codec was opened with
         // EXPORT_MVS (motionVectorsEnabled_). Skipping the lookup + vector
@@ -1346,15 +1379,13 @@ void Decoder::syncConvertWorkerLoop()
         entry.frameType = av_get_picture_type_char(w.frame.get()->pict_type);
         try
         {
+            entry.buffer = acquireOutputBuffer(nbytes);
             local_converter->convert(w.frame, entry.buffer.get());
         }
         catch (...)
         {
-            // Never hand a half-written pooled buffer to the consumer as-is:
-            // zero it so the failure (which the consumer rethrows via the
-            // latched decodeError_) cannot surface stale pixels on retry.
-            std::memset(entry.buffer.get(), 0, nbytes);
-            throw;
+            entry.buffer.reset();
+            entry.error = std::current_exception();
         }
 
         {
@@ -1448,6 +1479,13 @@ Decoder::PooledBufferPtr Decoder::acquireOutputBuffer(size_t nbytes)
     if (!raw)
         throw std::bad_alloc();
     return PooledBufferPtr(raw);
+}
+
+nelux::Tensor Decoder::tensorFromEntry(SyncConvertOutEntry entry)
+{
+    if (entry.error)
+        std::rethrow_exception(entry.error);
+    return tensorFromPooledBuffer(std::move(entry.buffer));
 }
 
 nelux::Tensor Decoder::tensorFromPooledBuffer(PooledBufferPtr buf)
@@ -1594,7 +1632,7 @@ nelux::Tensor Decoder::decodeNextFrameTensorSync(double* frame_timestamp)
                 }
                 continue;
             }
-            const int read = av_read_frame(formatCtx.get(), pkt.get());
+            const int read = palette_.read(formatCtx.get(), pkt.get(), videoStreamIndex);
             if (read < 0)
             {
                 if (isFatalReadError(read))
@@ -1650,7 +1688,7 @@ nelux::Tensor Decoder::decodeNextFrameTensorSync(double* frame_timestamp)
                 syncConsumeSeq_++;
                 lk.unlock();
                 // Zero-copy wrap on this (consumer/main) thread, not the worker.
-                return tensorFromPooledBuffer(std::move(e.buffer));
+                return tensorFromEntry(std::move(e));
             }
         }
 
@@ -1748,7 +1786,7 @@ nelux::Tensor Decoder::decodeNextFrameTensorSync(double* frame_timestamp)
             // Need more packets.
             if (!syncEofReached_)
             {
-                int rret = av_read_frame(formatCtx.get(), pkt.get());
+                int rret = palette_.read(formatCtx.get(), pkt.get(), videoStreamIndex);
                 if (rret < 0)
                 {
                     if (isFatalReadError(rret))
@@ -1868,6 +1906,7 @@ bool Decoder::seek(double timestamp)
 
     int64_t ts = convertTimestamp(timestamp);
     NELUX_DEBUG("Converted timestamp for seeking: {}", ts);
+    palette_.beforeSeek(formatCtx.get(), videoStreamIndex);
     int ret =
         av_seek_frame(formatCtx.get(), videoStreamIndex, ts, AVSEEK_FLAG_BACKWARD);
 
@@ -1990,15 +2029,8 @@ bool Decoder::hasZeroBasedTimeline() const
 int Decoder::getBitDepth() const
 {
     NELUX_TRACE("Getting bit depth");
-    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(
+    const int bitDepth = nelux::conversion::cpu::pixelFormatBitDepth(
         AVPixelFormat(formatCtx->streams[videoStreamIndex]->codecpar->format));
-    if (!desc)
-    {
-        NELUX_WARN("Unknown pixel format, defaulting to 8-bit");
-        return 8;
-    }
-
-    int bitDepth = desc->comp[0].depth;
     NELUX_TRACE("Bit depth: {}", bitDepth);
     return bitDepth;
 }
@@ -2033,6 +2065,7 @@ bool Decoder::seekToNearestKeyframe(double timestamp, double timelineOrigin)
     NELUX_DEBUG("Converted timestamp for keyframe seeking: {}", ts);
 
     // Perform seek operation to the nearest keyframe before the timestamp
+    palette_.beforeSeek(formatCtx.get(), videoStreamIndex);
     int ret =
         av_seek_frame(formatCtx.get(), videoStreamIndex, ts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0)
@@ -2174,12 +2207,21 @@ char Decoder::getLastFrameType() const
 {
     return lastFrameType_;
 }
+void Decoder::configureConverter(nelux::conversion::cpu::AutoToRGBConverter& target) const
+{
+    target.setOutputChannels(outChannels_);
+    target.setResizeFilter(resizeFlags_);
+    target.setGrayRange(grayRangeOf(formatCtx->streams[videoStreamIndex]));
+    target.setFixedOutput(properties.width, properties.height,
+                          force_8bit || properties.bitDepth <= 8);
+}
+
 void Decoder::setForce8Bit(bool enabled)
 {
     force_8bit = enabled;
     if (converter)
     {
-        converter->setForce8Bit(enabled);
+        configureConverter(*converter);
     }
 }
 
@@ -2190,7 +2232,7 @@ void Decoder::setOutputChannels(int channels)
     outChannels_ = channels;
     if (converter)
     {
-        converter->setOutputChannels(outChannels_);
+        configureConverter(*converter);
     }
     // Resize the pooled convert buffers for the new channel count. Any
     // previously sized pool buffers are dropped by acquireOutputBuffer when the
@@ -2320,27 +2362,9 @@ void Decoder::reconfigure(const std::string& filePath)
     initCodecContext();
     setProperties();
 
-    // Update converter if needed
-    if (converter)
-    {
-        converter->setOutputChannels(outChannels_);
-        converter->setResizeFilter(resizeFlags_);
-        if (resizeWidth_ > 0 && resizeHeight_ > 0)
-        {
-            converter->setOutputSize(resizeWidth_, resizeHeight_);
-        }
-    }
-    else
-    {
+    if (!converter)
         converter = std::make_unique<nelux::conversion::cpu::AutoToRGBConverter>();
-        converter->setForce8Bit(force_8bit);
-        converter->setOutputChannels(outChannels_);
-        converter->setResizeFilter(resizeFlags_);
-        if (resizeWidth_ > 0 && resizeHeight_ > 0)
-        {
-            converter->setOutputSize(resizeWidth_, resizeHeight_);
-        }
-    }
+    configureConverter(*converter);
 
     // Cache the file path
     cachedFilePath_ = filePath;
@@ -2689,7 +2713,7 @@ void Decoder::decodingLoop()
         }
 
         // Read a new packet from file
-        const int readRet = av_read_frame(formatCtx.get(), pkt.get());
+        const int readRet = palette_.read(formatCtx.get(), pkt.get(), videoStreamIndex);
         if (readRet >= 0)
         {
             if (pkt->stream_index == videoStreamIndex)
@@ -2902,7 +2926,7 @@ nelux::Tensor Decoder::decode_batch(const std::vector<int64_t>& indices)
             false        // normalize
         };
 
-        batch_decoder_ = std::make_unique<BatchDecoder>(config);
+        batch_decoder_ = std::make_unique<BatchDecoder>(config, palette_);
         NELUX_DEBUG("Batch decoder initialized");
     }
 
@@ -2912,7 +2936,9 @@ nelux::Tensor Decoder::decode_batch(const std::vector<int64_t>& indices)
     if (!batchCodecCtx_)
     {
         AVStream* stream = formatCtx->streams[videoStreamIndex];
-        const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
+        const AVCodec* codec = alphaDecoderFor(stream, outChannels_);
+        if (!codec)
+            codec = avcodec_find_decoder(stream->codecpar->codec_id);
         if (!codec)
             throw CxException("Failed to find decoder for batch context");
 
@@ -2954,6 +2980,7 @@ nelux::Tensor Decoder::decode_batch(const std::vector<int64_t>& indices)
         ctx->thread_type = batch_thread_types;
         ctx->time_base = stream->time_base;
         ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+        configureSoftwareDecoder(ctx, outChannels_);
         // Mirror the streaming context's motion-vector export opt-in. Without
         // this, a reader opened with motion_vectors=True silently gets a batch
         // context that never populates AV_FRAME_DATA_MOTION_VECTORS side-data.
@@ -2985,7 +3012,6 @@ nelux::Tensor Decoder::decode_batch(const std::vector<int64_t>& indices)
 
     return batch_decoder_->decode_batch(
         indices, formatCtx.get(), batchCodecCtx_.get(), videoStreamIndex,
-        nullptr, // SwsContext managed internally by BatchDecoder
         frameCount, positionValid);
 }
 

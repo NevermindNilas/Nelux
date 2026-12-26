@@ -2,14 +2,14 @@
  * NV12ToRGB.cu - CUDA kernels for YUV to RGB conversion
  * 
  * Inspired by NVIDIA Video Codec SDK (MIT License)
- * This implementation uses constant memory matrices and vectorized access
+ * This implementation uses per-launch matrices and vectorized access
  * for high-performance YUV to RGB color space conversion.
  * 
  * Supports:
  * - NV12 (8-bit 4:2:0), P016 (10-bit 4:2:0)
  * - NV16 (8-bit 4:2:2), P216 (10-bit 4:2:2)
  * - YUV444 (8-bit 4:4:4), YUV444P16 (16-bit 4:4:4)
- * - Multiple color standards: BT.601, BT.709, BT.2020, FCC, SMPTE240M
+ * - Multiple color standards: BT.601, BT.709, BT.2020, FCC, SMPTE240M, YCgCo, GBR
  * - Limited range (16-235) and full range (0-255) support
  * - Packed RGB24 and planar RGBP output formats
  * 
@@ -22,7 +22,6 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
-#include <mutex>
 
 namespace nelux::backends::cuda
 {
@@ -32,14 +31,17 @@ namespace nelux::backends::cuda
 // Color space standards (matches FFmpeg AVCOL_SPC_* values where applicable)
 //------------------------------------------------------------------------------
 enum ColorSpaceStandard {
+    ColorSpaceStandard_GBR = 0,         // No matrix: the planes are G, B, R (always full range)
     ColorSpaceStandard_BT709 = 1,       // HD content (most common)
-    ColorSpaceStandard_Unspecified = 2, // Will default to BT.709
+    ColorSpaceStandard_Unspecified = 2, // BT.601, as FFmpeg and the CPU path read it
     ColorSpaceStandard_FCC = 4,         // FCC Title 47
     ColorSpaceStandard_BT470BG = 5,     // BT.470 System B/G (PAL)
     ColorSpaceStandard_BT601 = 6,       // SD content (NTSC/PAL)
     ColorSpaceStandard_SMPTE240M = 7,   // Early HDTV
+    ColorSpaceStandard_YCgCo = 8,       // Cg in the Cb plane, Co in the Cr plane
     ColorSpaceStandard_BT2020 = 9,      // HDR/UHD content
-    ColorSpaceStandard_BT2020C = 10     // BT.2020 constant luminance
+    ColorSpaceStandard_BT2020C = 10,    // BT.2020 constant luminance
+    ColorSpaceStandard_Gray = 256       // Not an H.273 code: luma only, chroma ignored
 };
 
 //------------------------------------------------------------------------------
@@ -49,17 +51,6 @@ enum ColorRange {
     ColorRange_Limited = 0,  // Y: 16-235, UV: 16-240 (MPEG/TV range)
     ColorRange_Full = 1      // Y: 0-255, UV: 0-255 (JPEG/PC range)
 };
-
-//------------------------------------------------------------------------------
-// Constant memory for YUV to RGB conversion matrix
-// Using constant memory for faster access (cached and broadcast to all threads)
-//------------------------------------------------------------------------------
-__constant__ float matYuv2Rgb[3][3];
-// High-bit-depth kernels use pre-scaled coefficients. They must not share the
-// 8-bit symbol: each path has its own cache and may alternate on one device.
-__constant__ float matYuv2RgbScaled[3][3];
-
-template<class T> __device__ __forceinline__ T Clamp(T x, T lower, T upper);
 
 //------------------------------------------------------------------------------
 // RGB pixel types for vectorized access
@@ -107,62 +98,6 @@ struct RGBA32x2 {
     uint32_t x;
     uint32_t y;
 };
-
-//------------------------------------------------------------------------------
-// Helper function to compute the YUV->RGB matrix coefficients
-// Based on NVIDIA Video Codec SDK approach with extended color space support
-//------------------------------------------------------------------------------
-inline void GetColorSpaceConstants(int iMatrix, int colorRange, float &wr, float &wb, 
-                                   int &black, int &white, int &max, int &uvMax) {
-    // Set range-dependent values
-    if (colorRange == ColorRange_Full) {
-        black = 0;
-        white = 255;
-        uvMax = 255;
-    } else {
-        black = 16;
-        white = 235;
-        uvMax = 240;
-    }
-    max = 255;
-
-    switch (iMatrix)
-    {
-    case ColorSpaceStandard_BT709:
-    case ColorSpaceStandard_Unspecified:
-    default:
-        // BT.709 - HD content (most modern video)
-        wr = 0.2126f; wb = 0.0722f;
-        break;
-
-    case ColorSpaceStandard_FCC:
-        // FCC Title 47 (legacy NTSC)
-        wr = 0.30f; wb = 0.11f;
-        break;
-
-    case ColorSpaceStandard_BT470BG:
-    case ColorSpaceStandard_BT601:
-        // BT.601 / BT.470 - SD content
-        wr = 0.2990f; wb = 0.1140f;
-        break;
-
-    case ColorSpaceStandard_SMPTE240M:
-        // SMPTE 240M - Early HDTV (1988-1998)
-        wr = 0.212f; wb = 0.087f;
-        break;
-
-    case ColorSpaceStandard_BT2020:
-    case ColorSpaceStandard_BT2020C:
-        // BT.2020 - HDR/UHD content
-        wr = 0.2627f; wb = 0.0593f;
-        // For 10-bit content with limited range
-        if (colorRange == ColorRange_Limited) {
-            black = 64;   // 16 << 2 for 10-bit in 8-bit space
-            white = 940 >> 2;  // Scaled for 8-bit processing
-        }
-        break;
-    }
-}
 
 //------------------------------------------------------------------------------
 // Pre-computed YUV to RGB conversion matrices
@@ -226,108 +161,84 @@ static const float kMatSMPTE240MLimit[3][3] = {
     {1.164384f,  2.078705f,  0.000000f}    // B
 };
 
-// FCC (Legacy NTSC) - Limited Range
+// SMPTE 240M (Early HDTV) - Full Range
+static const float kMatSMPTE240MFull[3][3] = {
+    {1.000000f,  0.000000f,  1.576000f},   // R
+    {1.000000f, -0.226622f, -0.476622f},   // G
+    {1.000000f,  1.826000f,  0.000000f}    // B
+};
+
+// FCC (Legacy NTSC, kr=0.30 kb=0.11) - Limited Range
 static const float kMatFCCLimited[3][3] = {
-    {1.164384f,  0.000000f,  1.639589f},   // R
-    {1.164384f, -0.338572f, -0.743210f},   // G
-    {1.164384f,  2.032397f,  0.000000f}    // B
+    {1.164384f,  0.000000f,  1.593750f},   // R
+    {1.164384f, -0.377792f, -0.810381f},   // G
+    {1.164384f,  2.026339f,  0.000000f}    // B
+};
+
+// FCC (Legacy NTSC) - Full Range
+static const float kMatFCCFull[3][3] = {
+    {1.000000f,  0.000000f,  1.400000f},   // R
+    {1.000000f, -0.331864f, -0.711864f},   // G
+    {1.000000f,  1.780000f,  0.000000f}    // B
+};
+
+// YCgCo - Limited Range (columns Y, Cg, Co)
+static const float kMatYCgCoLimited[3][3] = {
+    {1.164384f, -1.138393f,  1.138393f},   // R = Y - Cg + Co
+    {1.164384f,  1.138393f,  0.000000f},   // G = Y + Cg
+    {1.164384f, -1.138393f, -1.138393f}    // B = Y - Cg - Co
+};
+
+// YCgCo - Full Range
+static const float kMatYCgCoFull[3][3] = {
+    {1.000000f, -1.000000f,  1.000000f},   // R
+    {1.000000f,  1.000000f,  0.000000f},   // G
+    {1.000000f, -1.000000f, -1.000000f}    // B
+};
+
+// GBR: the "Y" plane is G, "U" is B, "V" is R
+static const float kMatGBR[3][3] = {
+    {0.000000f,  0.000000f,  1.000000f},   // R
+    {1.000000f,  0.000000f,  0.000000f},   // G
+    {0.000000f,  1.000000f,  0.000000f}    // B
+};
+
+// Gray: luma alone, whatever the surface's chroma holds
+static const float kMatGrayLimited[3][3] = {
+    {1.164384f,  0.000000f,  0.000000f},
+    {1.164384f,  0.000000f,  0.000000f},
+    {1.164384f,  0.000000f,  0.000000f}
+};
+static const float kMatGrayFull[3][3] = {
+    {1.000000f,  0.000000f,  0.000000f},
+    {1.000000f,  0.000000f,  0.000000f},
+    {1.000000f,  0.000000f,  0.000000f}
 };
 
 //------------------------------------------------------------------------------
-// Set the YUV to RGB conversion matrix in constant memory
-// Uses pre-computed, validated matrices for color accuracy
+// Conversion constants, passed by value with every kernel launch
 //------------------------------------------------------------------------------
-// Cache the last (matrix, range) loaded into __constant__ memory so that we
-// don't re-issue cudaMemcpyToSymbolAsync every frame when the colorspace is
-// stable (the common case — colorspace doesn't change mid-stream). Constant
-// memory is global per CUDA context, so this cache is also context-global;
-// guarded by a mutex to keep multiple-decoder safety.
-static std::mutex g_matCacheMu;
-static int g_matCachedMatrix = -1;
-static int g_matCachedRange = -1;
-static cudaStream_t g_matCachedStream = nullptr;
+// They used to sit in __constant__ symbols shared by the whole process, so two
+// readers with different matrices overwrote each other's while kernels were
+// still queued. Kernel arguments live in the same constant memory and belong
+// to one launch.
+struct YuvToRgbConstants {
+    float m[3][3];   // Applied to (y - yOffset, u - uvOffset, v - uvOffset), giving 0..255
+    float yOffset;   // In sample units
+    float uvOffset;
+};
 
-void SetMatYuv2Rgb(int iMatrix, int colorRange, cudaStream_t stream) {
-    std::lock_guard<std::mutex> lk(g_matCacheMu);
-    if (stream == g_matCachedStream && iMatrix == g_matCachedMatrix &&
-        colorRange == g_matCachedRange)
-        return;  // Same matrix already in constant memory — skip H2D.
-
-    const float (*mat)[3] = nullptr;
-
-    // Select the appropriate pre-computed matrix based on color space and range
-    bool isFullRange = (colorRange == ColorRange_Full);
-
-    switch (iMatrix) {
-        case ColorSpaceStandard_BT709:
-        case ColorSpaceStandard_Unspecified:  // Default to BT.709 for HD
-        default:
-            mat = isFullRange ? kMatBT709Full : kMatBT709Limited;
-            break;
-            
-        case ColorSpaceStandard_BT601:
-        case ColorSpaceStandard_BT470BG:
-            mat = isFullRange ? kMatBT601Full : kMatBT601Limited;
-            break;
-            
-        case ColorSpaceStandard_BT2020:
-        case ColorSpaceStandard_BT2020C:
-            mat = isFullRange ? kMatBT2020Full : kMatBT2020Limited;
-            break;
-            
-        case ColorSpaceStandard_SMPTE240M:
-            // SMPTE 240M only has limited range in practice
-            mat = kMatSMPTE240MLimit;
-            break;
-            
-        case ColorSpaceStandard_FCC:
-            // FCC only has limited range
-            mat = kMatFCCLimited;
-            break;
-    }
-    
-    // Constant memory and this cache are shared across decoder streams.  The
-    // old async upload published the cache keys before the copy completed, so
-    // another decoder could observe a cache hit and launch its kernel against
-    // stale coefficients.  Matrix changes are rare; make the update complete
-    // before publishing it.
-    cudaError_t err = cudaMemcpyToSymbol(
-        matYuv2Rgb, mat, sizeof(float) * 9, 0, cudaMemcpyHostToDevice);
-    if (err == cudaSuccess) {
-        g_matCachedStream = stream;
-        g_matCachedMatrix = iMatrix;
-        g_matCachedRange = colorRange;
-    }
-}
-
-// Overload for backwards compatibility (defaults to limited range)
-void SetMatYuv2Rgb(int iMatrix, cudaStream_t stream) {
-    SetMatYuv2Rgb(iMatrix, ColorRange_Limited, stream);
-}
-
-template<class T> __device__ __forceinline__ T Clamp(T x, T lower, T upper);
-
-// ===== Implementer E: P010 separate Y/UV + real bitDepth (10/12/16) =====
-// Fused scale: host uploads mat*kNorm (see p016KNorm below), constexpr
-// reciprocal (no runtime div). Device uses (y-low16) with scaled matrix, float
-// only (no half). low16/mid16 are 4096/32768 for MSB-aligned limited-range
-// data regardless of bd (16<<(bd-8)<<(16-bd)=4096).
-static std::mutex g_matCacheScaledMu;
-static int g_matScaledMatrix = -1;
-static int g_matScaledRange = -1;
-static int g_matScaledBitDepth = -1;
-static cudaStream_t g_matScaledStream = nullptr;
-
-// Maps an MSB-aligned 16-bit sample onto the 8-bit units the kMat* tables
-// are written in. The two ranges need DIFFERENT factors:
+// Maps a sample onto the 8-bit units the kMat* tables are written in. Deeper
+// samples are MSB-aligned in 16 bits, and the two ranges need DIFFERENT factors:
 //  * Limited range is defined by exact powers of two: an n-bit limited sample
 //    is the 8-bit value * 2^(n-8) (BT.709/BT.2020: white 235 -> 940 at 10 bit),
 //    and MSB alignment multiplies by another 2^(16-n), so every depth is the
 //    8-bit value * 256 exactly. Dividing by the full-range maximum instead
 //    (65472 for 10 bit) made limited-range white 254.0 rather than 255.
 //  * Full range spans 0..(2^n-1), so it maps that span onto 0..255.
-inline float p016KNorm(int bitDepth, bool fullRange) {
-    // constexpr-equivalent reciprocal, hoisted: no per-pixel division.
+inline float sampleNorm(int bitDepth, bool fullRange) {
+    if (bitDepth == 8)
+        return 1.0f;
     if (!fullRange)
         return 1.0f / 256.0f;
     // 10: 255/(1023<<6)=255/65472, 12: 255/(4095<<4)=255/65520, 16: 255/65535.
@@ -339,90 +250,100 @@ inline float p016KNorm(int bitDepth, bool fullRange) {
     }
 }
 
-void SetMatYuv2RgbScaled(int iMatrix, int colorRange, int bitDepth, cudaStream_t stream) {
-    if (bitDepth != 10 && bitDepth != 12 && bitDepth != 16)
-        bitDepth = 16;
-    {
-        std::lock_guard<std::mutex> lk(g_matCacheScaledMu);
-        if (stream == g_matScaledStream && iMatrix == g_matScaledMatrix &&
-            colorRange == g_matScaledRange && bitDepth == g_matScaledBitDepth)
-            return;
-    }
+// bitDepth 8 means 8-bit samples; 10, 12 and 16 are MSB-aligned 16-bit ones,
+// and any other depth is read as 16.
+static YuvToRgbConstants yuvToRgbConstants(int colorSpace, int colorRange, int bitDepth) {
+    bool full = (colorRange == ColorRange_Full);
     const float (*mat)[3] = nullptr;
-    bool isFullRange = (colorRange == ColorRange_Full);
-    switch (iMatrix) {
+    switch (colorSpace) {
         case ColorSpaceStandard_BT709:
-        case ColorSpaceStandard_Unspecified:
-        default:
-            mat = isFullRange ? kMatBT709Full : kMatBT709Limited;
-            break;
-        case ColorSpaceStandard_BT601:
-        case ColorSpaceStandard_BT470BG:
-            mat = isFullRange ? kMatBT601Full : kMatBT601Limited;
+            mat = full ? kMatBT709Full : kMatBT709Limited;
             break;
         case ColorSpaceStandard_BT2020:
         case ColorSpaceStandard_BT2020C:
-            mat = isFullRange ? kMatBT2020Full : kMatBT2020Limited;
+            mat = full ? kMatBT2020Full : kMatBT2020Limited;
             break;
         case ColorSpaceStandard_SMPTE240M:
-            mat = kMatSMPTE240MLimit;
+            mat = full ? kMatSMPTE240MFull : kMatSMPTE240MLimit;
             break;
         case ColorSpaceStandard_FCC:
-            mat = kMatFCCLimited;
+            mat = full ? kMatFCCFull : kMatFCCLimited;
+            break;
+        case ColorSpaceStandard_YCgCo:
+            mat = full ? kMatYCgCoFull : kMatYCgCoLimited;
+            break;
+        case ColorSpaceStandard_GBR:
+            // FFmpeg reads RGB planes as full range whatever the tag says.
+            full = true;
+            mat = kMatGBR;
+            break;
+        case ColorSpaceStandard_Gray:
+            mat = full ? kMatGrayFull : kMatGrayLimited;
+            break;
+        case ColorSpaceStandard_BT601:
+        case ColorSpaceStandard_BT470BG:
+        case ColorSpaceStandard_Unspecified:
+        default:
+            mat = full ? kMatBT601Full : kMatBT601Limited;
             break;
     }
-    const float kNorm = p016KNorm(bitDepth, isFullRange);
-    // Fuse scale into host matrix: mat' = mat * kNorm.
-    float scaled[3][3];
+    const float norm = sampleNorm(bitDepth, full);
+    const float unit = (bitDepth == 8) ? 1.0f : 256.0f;  // One 8-bit step in sample units
+    YuvToRgbConstants k;
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c)
-            scaled[r][c] = mat[r][c] * kNorm;
-    cudaError_t err = cudaMemcpyToSymbol(
-        matYuv2RgbScaled, scaled, sizeof(float) * 9, 0, cudaMemcpyHostToDevice);
-    if (err == cudaSuccess) {
-        std::lock_guard<std::mutex> lk(g_matCacheScaledMu);
-        g_matScaledStream = stream;
-        g_matScaledMatrix = iMatrix;
-        g_matScaledRange = colorRange;
-        g_matScaledBitDepth = bitDepth;
-    }
+            k.m[r][c] = mat[r][c] * norm;
+    k.yOffset = full ? 0.0f : 16.0f * unit;
+    k.uvOffset = (colorSpace == ColorSpaceStandard_GBR) ? 0.0f : 128.0f * unit;
+    return k;
 }
 
-// BitDepth-correct conversion using the scaled matrix (float only).
-// low16/mid16 hoisted as constants (4096/32768 limited, 0/32768 full).
-template<int BitDepth>
-__device__ __forceinline__ RGB24 YuvToRgbBDForPixel(uint16_t y, uint16_t u, uint16_t v, bool fullRange) {
-    const int low16 = fullRange ? 0 : 4096;
-    const int mid16 = 32768;
-    float fy = static_cast<float>(static_cast<int>(y) - low16);
-    float fu = static_cast<float>(static_cast<int>(u) - mid16);
-    float fv = static_cast<float>(static_cast<int>(v) - mid16);
-    // __fmaf_rn: same math, fused rounding (within test tolerance).
-    float rf = __fmaf_rn(matYuv2RgbScaled[0][0], fy, __fmaf_rn(matYuv2RgbScaled[0][1], fu, matYuv2RgbScaled[0][2] * fv));
-    float gf = __fmaf_rn(matYuv2RgbScaled[1][0], fy, __fmaf_rn(matYuv2RgbScaled[1][1], fu, matYuv2RgbScaled[1][2] * fv));
-    float bf = __fmaf_rn(matYuv2RgbScaled[2][0], fy, __fmaf_rn(matYuv2RgbScaled[2][1], fu, matYuv2RgbScaled[2][2] * fv));
+//------------------------------------------------------------------------------
+// Device helper functions
+//------------------------------------------------------------------------------
+template<class T>
+__device__ __forceinline__ T Clamp(T x, T lower, T upper) {
+    return x < lower ? lower : (x > upper ? upper : x);
+}
+
+// One YUV sample triple to RGB in 0..255 units, not yet rounded or clamped.
+// YuvUnit is uint8_t, or uint16_t for MSB-aligned 10/12/16-bit samples.
+template<class YuvUnit>
+__device__ __forceinline__ float3 YuvToRgbFloat(YuvUnit y, YuvUnit u, YuvUnit v,
+                                                const YuvToRgbConstants& cc) {
+    const float fy = static_cast<float>(y) - cc.yOffset;
+    const float fu = static_cast<float>(u) - cc.uvOffset;
+    const float fv = static_cast<float>(v) - cc.uvOffset;
+    return make_float3(
+        __fmaf_rn(cc.m[0][0], fy, __fmaf_rn(cc.m[0][1], fu, cc.m[0][2] * fv)),
+        __fmaf_rn(cc.m[1][0], fy, __fmaf_rn(cc.m[1][1], fu, cc.m[1][2] * fv)),
+        __fmaf_rn(cc.m[2][0], fy, __fmaf_rn(cc.m[2][1], fu, cc.m[2][2] * fv)));
+}
+
+template<class YuvUnit>
+__device__ __forceinline__ RGB24 YuvToRgbForPixel(YuvUnit y, YuvUnit u, YuvUnit v,
+                                                  const YuvToRgbConstants& cc) {
+    const float3 f = YuvToRgbFloat(y, u, v, cc);
     RGB24 rgb;
-    rgb.r = static_cast<uint8_t>(Clamp(rf + 0.5f, 0.0f, 255.0f));
-    rgb.g = static_cast<uint8_t>(Clamp(gf + 0.5f, 0.0f, 255.0f));
-    rgb.b = static_cast<uint8_t>(Clamp(bf + 0.5f, 0.0f, 255.0f));
+    rgb.r = static_cast<uint8_t>(Clamp(f.x + 0.5f, 0.0f, 255.0f));
+    rgb.g = static_cast<uint8_t>(Clamp(f.y + 0.5f, 0.0f, 255.0f));
+    rgb.b = static_cast<uint8_t>(Clamp(f.z + 0.5f, 0.0f, 255.0f));
     return rgb;
 }
 
-template<int BitDepth>
-__device__ __forceinline__ RGB48 YuvToRgb48BDForPixel(uint16_t y, uint16_t u, uint16_t v, bool fullRange) {
-    const int low16 = fullRange ? 0 : 4096;
-    const int mid16 = 32768;
-    float fy = static_cast<float>(static_cast<int>(y) - low16);
-    float fu = static_cast<float>(static_cast<int>(u) - mid16);
-    float fv = static_cast<float>(static_cast<int>(v) - mid16);
-    float rf = __fmaf_rn(matYuv2RgbScaled[0][0], fy, __fmaf_rn(matYuv2RgbScaled[0][1], fu, matYuv2RgbScaled[0][2] * fv));
-    float gf = __fmaf_rn(matYuv2RgbScaled[1][0], fy, __fmaf_rn(matYuv2RgbScaled[1][1], fu, matYuv2RgbScaled[1][2] * fv));
-    float bf = __fmaf_rn(matYuv2RgbScaled[2][0], fy, __fmaf_rn(matYuv2RgbScaled[2][1], fu, matYuv2RgbScaled[2][2] * fv));
-    const float kTo16Bit = 257.0f;
+// The same conversion quantised onto the 16-bit range instead of a byte, so the
+// full source precision survives. That matches what libswscale produces for
+// RGB48LE, so the NVDEC and CPU decode paths put the same value range into a
+// uint16 tensor.
+template<class YuvUnit>
+__device__ __forceinline__ RGB48 YuvToRgb48ForPixel(YuvUnit y, YuvUnit u, YuvUnit v,
+                                                    const YuvToRgbConstants& cc) {
+    const float3 f = YuvToRgbFloat(y, u, v, cc);
+    const float kTo16Bit = 257.0f;  // 65535/255
     RGB48 rgb;
-    rgb.r = static_cast<uint16_t>(Clamp(rf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
-    rgb.g = static_cast<uint16_t>(Clamp(gf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
-    rgb.b = static_cast<uint16_t>(Clamp(bf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
+    rgb.r = static_cast<uint16_t>(Clamp(f.x * kTo16Bit + 0.5f, 0.0f, 65535.0f));
+    rgb.g = static_cast<uint16_t>(Clamp(f.y * kTo16Bit + 0.5f, 0.0f, 65535.0f));
+    rgb.b = static_cast<uint16_t>(Clamp(f.z * kTo16Bit + 0.5f, 0.0f, 65535.0f));
     return rgb;
 }
 
@@ -445,9 +366,8 @@ __device__ __forceinline__ void writeRgb24x2Packed(uint8_t* dst, RGB24 a, RGB24 
     }
 }
 
-// Separate Y/UV P016 kernels: real bitDepth template, __ldg on Y/UV,
-// const __restrict__, hoisted low/mid/fullRange, 32x4 (128T) + launch_bounds.
-template<int BitDepth>
+// Separate Y/UV P016 kernels: __ldg on Y/UV, const __restrict__, 32x4 (128T) +
+// launch_bounds. The bit depth is in the conversion constants.
 __global__ void __launch_bounds__(128, 6) P016SeparateToRgb24KernelBD(
     const uint8_t* __restrict__ pY,
     const uint8_t* __restrict__ pUV,
@@ -457,7 +377,7 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb24KernelBD(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -474,7 +394,7 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb24KernelBD(
                 uint16_t yv = pRowY[xx];
                 uint16_t uv0 = pRowUV[uvx];
                 uint16_t uv1 = pRowUV[uvx + 1];
-                RGB24 rgb = YuvToRgbBDForPixel<BitDepth>(yv, uv0, uv1, fullRange);
+                RGB24 rgb = YuvToRgbForPixel<uint16_t>(yv, uv0, uv1, cc);
                 uint8_t* pDst = pRgb + yy * nRgbPitch + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -487,17 +407,16 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb24KernelBD(
     ushort2 y1 = __ldg(reinterpret_cast<const ushort2*>(pSrcY1));
     const uint16_t* pSrcUV = reinterpret_cast<const uint16_t*>(pUV + (y / 2) * nUVPitch) + x;
     ushort2 uv = __ldg(reinterpret_cast<const ushort2*>(pSrcUV));
-    RGB24 rgb00 = YuvToRgbBDForPixel<BitDepth>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbBDForPixel<BitDepth>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbBDForPixel<BitDepth>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbBDForPixel<BitDepth>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint16_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint16_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint16_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint16_t>(y1.y, uv.x, uv.y, cc);
     uint8_t* pDst0 = pRgb + y * nRgbPitch + x * 3;
     uint8_t* pDst1 = pRgb + (y + 1) * nRgbPitch + x * 3;
     writeRgb24x2Packed(pDst0, rgb00, rgb01);
     writeRgb24x2Packed(pDst1, rgb10, rgb11);
 }
 
-template<int BitDepth>
 __global__ void __launch_bounds__(128, 6) P016SeparateToRgb48KernelBD(
     const uint8_t* __restrict__ pY,
     const uint8_t* __restrict__ pUV,
@@ -507,7 +426,7 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb48KernelBD(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -521,7 +440,7 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb48KernelBD(
             uint16_t* pDst16 = reinterpret_cast<uint16_t*>(pRgb + yy * nRgbPitch);
             for (int xx = x; xx < x + 2 && xx < nWidth; ++xx) {
                 const int uvx = xx & ~1;
-                RGB48 rgb = YuvToRgb48BDForPixel<BitDepth>(pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], fullRange);
+                RGB48 rgb = YuvToRgb48ForPixel<uint16_t>(pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], cc);
                 uint16_t* pDst = pDst16 + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -534,10 +453,10 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb48KernelBD(
     ushort2 y1 = __ldg(reinterpret_cast<const ushort2*>(pSrcY1));
     const uint16_t* pSrcUV = reinterpret_cast<const uint16_t*>(pUV + (y / 2) * nUVPitch) + x;
     ushort2 uv = __ldg(reinterpret_cast<const ushort2*>(pSrcUV));
-    RGB48 rgb00 = YuvToRgb48BDForPixel<BitDepth>(y0.x, uv.x, uv.y, fullRange);
-    RGB48 rgb01 = YuvToRgb48BDForPixel<BitDepth>(y0.y, uv.x, uv.y, fullRange);
-    RGB48 rgb10 = YuvToRgb48BDForPixel<BitDepth>(y1.x, uv.x, uv.y, fullRange);
-    RGB48 rgb11 = YuvToRgb48BDForPixel<BitDepth>(y1.y, uv.x, uv.y, fullRange);
+    RGB48 rgb00 = YuvToRgb48ForPixel<uint16_t>(y0.x, uv.x, uv.y, cc);
+    RGB48 rgb01 = YuvToRgb48ForPixel<uint16_t>(y0.y, uv.x, uv.y, cc);
+    RGB48 rgb10 = YuvToRgb48ForPixel<uint16_t>(y1.x, uv.x, uv.y, cc);
+    RGB48 rgb11 = YuvToRgb48ForPixel<uint16_t>(y1.y, uv.x, uv.y, cc);
     uint16_t* pDst0 = reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
     uint16_t* pDst1 = reinterpret_cast<uint16_t*>(pRgb + (y + 1) * nRgbPitch) + x * 3;
     pDst0[0] = rgb00.r; pDst0[1] = rgb00.g; pDst0[2] = rgb00.b;
@@ -546,8 +465,7 @@ __global__ void __launch_bounds__(128, 6) P016SeparateToRgb48KernelBD(
     pDst1[3] = rgb11.r; pDst1[4] = rgb11.g; pDst1[5] = rgb11.b;
 }
 
-// YUV444P16 bitDepth-correct kernels (__ldg only per spec, no shared tile yet).
-template<int BitDepth>
+// YUV444P16 kernels (__ldg only per spec, no shared tile yet).
 __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24KernelBD(
     const uint8_t* __restrict__ pY,
     const uint8_t* __restrict__ pU,
@@ -557,7 +475,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24KernelBD(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -574,8 +492,8 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24KernelBD(
             reinterpret_cast<const uint16_t*>(pU + y * nYuvPitch);
         const uint16_t* pRowV =
             reinterpret_cast<const uint16_t*>(pV + y * nYuvPitch);
-        RGB24 rgb = YuvToRgbBDForPixel<BitDepth>(pRowY[x], pRowU[x], pRowV[x],
-                                                 fullRange);
+        RGB24 rgb = YuvToRgbForPixel<uint16_t>(pRowY[x], pRowU[x], pRowV[x],
+                                                 cc);
         uint8_t* pDstTail = pRgb + y * nRgbPitch + x * 3;
         pDstTail[0] = rgb.r; pDstTail[1] = rgb.g; pDstTail[2] = rgb.b;
         return;
@@ -586,13 +504,12 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24KernelBD(
     ushort2 yy = __ldg(reinterpret_cast<const ushort2*>(pSrcY));
     ushort2 uu = __ldg(reinterpret_cast<const ushort2*>(pSrcU));
     ushort2 vv = __ldg(reinterpret_cast<const ushort2*>(pSrcV));
-    RGB24 rgb0 = YuvToRgbBDForPixel<BitDepth>(yy.x, uu.x, vv.x, fullRange);
-    RGB24 rgb1 = YuvToRgbBDForPixel<BitDepth>(yy.y, uu.y, vv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint16_t>(yy.x, uu.x, vv.x, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint16_t>(yy.y, uu.y, vv.y, cc);
     uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
     writeRgb24x2Packed(pDst, rgb0, rgb1);
 }
 
-template<int BitDepth>
 __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48KernelBD(
     const uint8_t* __restrict__ pY,
     const uint8_t* __restrict__ pU,
@@ -602,7 +519,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48KernelBD(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -619,8 +536,8 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48KernelBD(
             reinterpret_cast<const uint16_t*>(pU + y * nYuvPitch);
         const uint16_t* pRowV =
             reinterpret_cast<const uint16_t*>(pV + y * nYuvPitch);
-        RGB48 rgb = YuvToRgb48BDForPixel<BitDepth>(pRowY[x], pRowU[x],
-                                                   pRowV[x], fullRange);
+        RGB48 rgb = YuvToRgb48ForPixel<uint16_t>(pRowY[x], pRowU[x],
+                                                   pRowV[x], cc);
         uint16_t* pDstTail =
             reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
         pDstTail[0] = rgb.r; pDstTail[1] = rgb.g; pDstTail[2] = rgb.b;
@@ -632,140 +549,14 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48KernelBD(
     ushort2 yy = __ldg(reinterpret_cast<const ushort2*>(pSrcY));
     ushort2 uu = __ldg(reinterpret_cast<const ushort2*>(pSrcU));
     ushort2 vv = __ldg(reinterpret_cast<const ushort2*>(pSrcV));
-    RGB48 rgb0 = YuvToRgb48BDForPixel<BitDepth>(yy.x, uu.x, vv.x, fullRange);
-    RGB48 rgb1 = YuvToRgb48BDForPixel<BitDepth>(yy.y, uu.y, vv.y, fullRange);
+    RGB48 rgb0 = YuvToRgb48ForPixel<uint16_t>(yy.x, uu.x, vv.x, cc);
+    RGB48 rgb1 = YuvToRgb48ForPixel<uint16_t>(yy.y, uu.y, vv.y, cc);
     uint16_t* pDst = reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
     pDst[0] = rgb0.r; pDst[1] = rgb0.g; pDst[2] = rgb0.b;
     pDst[3] = rgb1.r; pDst[4] = rgb1.g; pDst[5] = rgb1.b;
 }
 
 
-
-//------------------------------------------------------------------------------
-// Device helper functions
-//------------------------------------------------------------------------------
-template<class T>
-__device__ __forceinline__ T Clamp(T x, T lower, T upper) {
-    return x < lower ? lower : (x > upper ? upper : x);
-}
-
-/**
- * @brief Convert a single YUV pixel to RGB using the constant memory matrix
- * 
- * The pre-computed matrices already include:
- * - Y scale factor (1.164 for limited range, 1.0 for full range)
- * - UV scale factors for proper chroma expansion
- * 
- * This kernel handles:
- * - Subtracting Y offset (16 for limited range, 0 for full range)
- * - Subtracting UV offset (128 for 8-bit, scaled for higher bit depths)
- * - Applying the matrix multiplication
- * - Clamping to valid RGB range with rounding
- * 
- * @tparam YuvUnit Type of YUV component (uint8_t for 8-bit, uint16_t for 10/16-bit)
- * @param y Y component
- * @param u U component  
- * @param v V component
- * @param fullRange Whether input is full range (0-255) or limited (16-235)
- * @return RGB24 pixel
- */
-template<class YuvUnit>
-__device__ __forceinline__ RGB24 YuvToRgbForPixel(YuvUnit y, YuvUnit u, YuvUnit v, bool fullRange = false) {
-    const int bitDepth = sizeof(YuvUnit) * 8;
-    
-    // For 8-bit: low=16 (limited) or 0 (full), mid=128
-    // For 10-bit: low=64 (limited) or 0 (full), mid=512
-    // For 16-bit: low=4096 (limited) or 0 (full), mid=32768
-    const int low = fullRange ? 0 : (1 << (bitDepth - 4));   // Y offset
-    const int mid = 1 << (bitDepth - 1);                      // UV offset (128 for 8-bit)
-    
-    // Normalize to 8-bit equivalent values before matrix multiplication
-    // This ensures our 8-bit calibrated matrices work for all bit depths
-    // Limited range scales by an exact power of two (see p016KNorm); only full
-    // range maps the 0..(2^n-1) span onto 0..255.
-    float normScale = (bitDepth <= 8) ? 1.0f
-                      : fullRange     ? (255.0f / static_cast<float>((1 << bitDepth) - 1))
-                                      : (1.0f / static_cast<float>(1 << (bitDepth - 8)));
-    float lowNorm = static_cast<float>(low) * normScale;
-    float midNorm = static_cast<float>(mid) * normScale;
-    
-    // Convert to normalized values (0-255 equivalent scale)
-    float fy = static_cast<float>(y) * normScale - lowNorm;
-    float fu = static_cast<float>(u) * normScale - midNorm;
-    float fv = static_cast<float>(v) * normScale - midNorm;
-    
-    // Apply YUV to RGB matrix multiplication (fused: same math, __fmaf_rn).
-    float rf = __fmaf_rn(matYuv2Rgb[0][0], fy, __fmaf_rn(matYuv2Rgb[0][1], fu, matYuv2Rgb[0][2] * fv));
-    float gf = __fmaf_rn(matYuv2Rgb[1][0], fy, __fmaf_rn(matYuv2Rgb[1][1], fu, matYuv2Rgb[1][2] * fv));
-    float bf = __fmaf_rn(matYuv2Rgb[2][0], fy, __fmaf_rn(matYuv2Rgb[2][1], fu, matYuv2Rgb[2][2] * fv));
-    
-    // Round and clamp to [0, 255]
-    RGB24 rgb;
-    rgb.r = static_cast<uint8_t>(Clamp(rf + 0.5f, 0.0f, 255.0f));
-    rgb.g = static_cast<uint8_t>(Clamp(gf + 0.5f, 0.0f, 255.0f));
-    rgb.b = static_cast<uint8_t>(Clamp(bf + 0.5f, 0.0f, 255.0f));
-    return rgb;
-}
-
-/**
- * @brief Convert YUV to a 16-bit-per-channel RGB48 pixel.
- *
- * Identical math to YuvToRgbForPixel: the source sample is normalised to the
- * 8-bit-equivalent float scale the matYuv2Rgb coefficients are calibrated for,
- * and the matrix is applied in float, so the full source precision survives.
- * Only the final quantisation differs — the result is scaled onto the 16-bit
- * range (65535/255) instead of being rounded to a byte. That matches what
- * libswscale produces for RGB48LE, so the NVDEC and CPU decode paths put the
- * same value range into a uint16 tensor.
- *
- * @tparam YuvUnit Type of YUV component (uint16_t for 10/12/16-bit sources)
- */
-template<class YuvUnit>
-__device__ __forceinline__ RGB48 YuvToRgb48ForPixel(YuvUnit y, YuvUnit u, YuvUnit v, bool fullRange = false) {
-    const int bitDepth = sizeof(YuvUnit) * 8;
-
-    const int low = fullRange ? 0 : (1 << (bitDepth - 4));   // Y offset
-    const int mid = 1 << (bitDepth - 1);                     // UV offset
-
-    // Limited range scales by an exact power of two (see p016KNorm); only full
-    // range maps the 0..(2^n-1) span onto 0..255.
-    float normScale = (bitDepth <= 8) ? 1.0f
-                      : fullRange     ? (255.0f / static_cast<float>((1 << bitDepth) - 1))
-                                      : (1.0f / static_cast<float>(1 << (bitDepth - 8)));
-    float lowNorm = static_cast<float>(low) * normScale;
-    float midNorm = static_cast<float>(mid) * normScale;
-
-    float fy = static_cast<float>(y) * normScale - lowNorm;
-    float fu = static_cast<float>(u) * normScale - midNorm;
-    float fv = static_cast<float>(v) * normScale - midNorm;
-
-    float rf = __fmaf_rn(matYuv2Rgb[0][0], fy, __fmaf_rn(matYuv2Rgb[0][1], fu, matYuv2Rgb[0][2] * fv));
-    float gf = __fmaf_rn(matYuv2Rgb[1][0], fy, __fmaf_rn(matYuv2Rgb[1][1], fu, matYuv2Rgb[1][2] * fv));
-    float bf = __fmaf_rn(matYuv2Rgb[2][0], fy, __fmaf_rn(matYuv2Rgb[2][1], fu, matYuv2Rgb[2][2] * fv));
-
-    // 65535/255 — widen the 0..255 float result onto the full 16-bit range.
-    const float kTo16Bit = 257.0f;
-
-    RGB48 rgb;
-    rgb.r = static_cast<uint16_t>(Clamp(rf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
-    rgb.g = static_cast<uint16_t>(Clamp(gf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
-    rgb.b = static_cast<uint16_t>(Clamp(bf * kTo16Bit + 0.5f, 0.0f, 65535.0f));
-    return rgb;
-}
-
-/**
- * @brief Convert YUV to RGBA32 with alpha channel
- */
-template<class YuvUnit>
-__device__ __forceinline__ RGBA32 YuvToRgbaForPixel(YuvUnit y, YuvUnit u, YuvUnit v, uint8_t alpha = 255, bool fullRange = false) {
-    RGB24 rgb = YuvToRgbForPixel(y, u, v, fullRange);
-    RGBA32 rgba;
-    rgba.c.r = rgb.r;
-    rgba.c.g = rgb.g;
-    rgba.c.b = rgb.b;
-    rgba.c.a = alpha;
-    return rgba;
-}
 
 //==============================================================================
 // NV12 KERNELS (4:2:0, 8-bit)
@@ -782,7 +573,7 @@ __global__ void __launch_bounds__(128, 6) Nv12ToRgb24Kernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     // Each thread processes a 2x2 block of pixels
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
@@ -804,7 +595,7 @@ __global__ void __launch_bounds__(128, 6) Nv12ToRgb24Kernel(
                 const uint8_t* pUVpx = pNv12 + nSurfaceHeight * nNv12Pitch +
                                        (yy / 2) * nNv12Pitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 uint8_t* pDst = pRgb + yy * nRgbPitch + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -822,10 +613,10 @@ __global__ void __launch_bounds__(128, 6) Nv12ToRgb24Kernel(
     uchar2 uv = *reinterpret_cast<const uchar2*>(pSrcUV);
     
     // Convert 4 pixels
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst0 = pRgb + y * nRgbPitch + x * 3;
@@ -851,7 +642,7 @@ __global__ void Nv12ToRgbPlanarKernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -870,7 +661,7 @@ __global__ void Nv12ToRgbPlanarKernel(
                 const uint8_t* pUVpx = pNv12 + nSurfaceHeight * nNv12Pitch +
                                        (yy / 2) * nNv12Pitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 const int idx = yy * nWidth + xx;
                 pRgbp[idx] = rgb.r;
                 pRgbp[tailPlane + idx] = rgb.g;
@@ -892,10 +683,10 @@ __global__ void Nv12ToRgbPlanarKernel(
     uchar2 uv = *reinterpret_cast<const uchar2*>(pSrcUV);
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Write to planar format - R plane
     int idx0 = y * nWidth + x;
@@ -926,7 +717,7 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgb24Kernel(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -944,7 +735,7 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgb24Kernel(
                 uint8_t yVal = *(pY + yy * nYPitch + xx);
                 const uint8_t* pUVpx = pUV + (yy / 2) * nUVPitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 uint8_t* pDst = pRgb + yy * nRgbPitch + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -962,10 +753,10 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgb24Kernel(
     uchar2 uv = __ldg(reinterpret_cast<const uchar2*>(pSrcUV));
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Packed RGB24 writes: uint32+uint16 when 4B-aligned, else byte fallback.
     uint8_t* pDst0 = pRgb + y * nRgbPitch + x * 3;
@@ -986,7 +777,7 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgba32Kernel(
     int nRgbaPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -1004,7 +795,7 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgba32Kernel(
                 uint8_t yVal = *(pY + yy * nYPitch + xx);
                 const uint8_t* pUVpx = pUV + (yy / 2) * nUVPitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 uint8_t* pDst = pRgba + yy * nRgbaPitch + xx * 4;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
                 pDst[3] = 255;
@@ -1023,10 +814,10 @@ __global__ void __launch_bounds__(128, 6) Nv12SeparateToRgba32Kernel(
     uchar2 uv = __ldg(reinterpret_cast<const uchar2*>(pSrcUV));
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Write RGBA32 pixels (4 bytes each)
     // We can use uchar4 vector writes or int writes if aligned32, but standard ptr access is safe
@@ -1057,7 +848,7 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb24Kernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -1078,7 +869,7 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb24Kernel(
             for (int xx = x; xx < x + 2 && xx < nWidth; ++xx) {
                 const int uvx = xx & ~1;
                 RGB24 rgb = YuvToRgbForPixel<uint16_t>(
-                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], fullRange);
+                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], cc);
                 uint8_t* pDst = pRgb + yy * nRgbPitch + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -1097,10 +888,10 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb24Kernel(
     ushort2 uv = *reinterpret_cast<const ushort2*>(pSrcUV);
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint16_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint16_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint16_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint16_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint16_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint16_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint16_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint16_t>(y1.y, uv.x, uv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst0 = pRgb + y * nRgbPitch + x * 3;
@@ -1129,7 +920,7 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb48Kernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -1152,7 +943,7 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb48Kernel(
             for (int xx = x; xx < x + 2 && xx < nWidth; ++xx) {
                 const int uvx = xx & ~1;
                 RGB48 rgb = YuvToRgb48ForPixel<uint16_t>(
-                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], fullRange);
+                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], cc);
                 uint16_t* pDst = pDst16 + xx * 3;
                 pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
             }
@@ -1168,10 +959,10 @@ __global__ void __launch_bounds__(128, 6) P016ToRgb48Kernel(
     const uint16_t* pSrcUV = reinterpret_cast<const uint16_t*>(pP016 + nSurfaceHeight * nP016Pitch + (y / 2) * nP016Pitch) + x;
     ushort2 uv = *reinterpret_cast<const ushort2*>(pSrcUV);
 
-    RGB48 rgb00 = YuvToRgb48ForPixel<uint16_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB48 rgb01 = YuvToRgb48ForPixel<uint16_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB48 rgb10 = YuvToRgb48ForPixel<uint16_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB48 rgb11 = YuvToRgb48ForPixel<uint16_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB48 rgb00 = YuvToRgb48ForPixel<uint16_t>(y0.x, uv.x, uv.y, cc);
+    RGB48 rgb01 = YuvToRgb48ForPixel<uint16_t>(y0.y, uv.x, uv.y, cc);
+    RGB48 rgb10 = YuvToRgb48ForPixel<uint16_t>(y1.x, uv.x, uv.y, cc);
+    RGB48 rgb11 = YuvToRgb48ForPixel<uint16_t>(y1.y, uv.x, uv.y, cc);
 
     uint16_t* pDst0 = reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
     uint16_t* pDst1 = reinterpret_cast<uint16_t*>(pRgb + (y + 1) * nRgbPitch) + x * 3;
@@ -1193,7 +984,7 @@ __global__ void P016ToRgbPlanarKernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = (threadIdx.y + blockIdx.y * blockDim.y) * 2;
@@ -1215,7 +1006,7 @@ __global__ void P016ToRgbPlanarKernel(
             for (int xx = x; xx < x + 2 && xx < nWidth; ++xx) {
                 const int uvx = xx & ~1;
                 RGB24 rgb = YuvToRgbForPixel<uint16_t>(
-                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], fullRange);
+                    pRowY[xx], pRowUV[uvx], pRowUV[uvx + 1], cc);
                 const int idx = yy * nWidth + xx;
                 pRgbp[idx] = rgb.r;
                 pRgbp[tailPlane + idx] = rgb.g;
@@ -1238,10 +1029,10 @@ __global__ void P016ToRgbPlanarKernel(
     ushort2 uv = *reinterpret_cast<const ushort2*>(pSrcUV);
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint16_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint16_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint16_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint16_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint16_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint16_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint16_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint16_t>(y1.y, uv.x, uv.y, cc);
     
     // Write to planar format
     int idx0 = y * nWidth + x;
@@ -1271,7 +1062,7 @@ __global__ void Nv16ToRgb24Kernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     // Each thread processes 2 horizontal pixels (they share UV)
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
@@ -1289,7 +1080,7 @@ __global__ void Nv16ToRgb24Kernel(
         const uint8_t* pUVpx =
             pNv16 + nSurfaceHeight * nNv16Pitch + y * nNv16Pitch + (x & ~1);
         RGB24 rgb =
-            YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1], fullRange);
+            YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1], cc);
         uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
         pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
         return;
@@ -1304,8 +1095,8 @@ __global__ void Nv16ToRgb24Kernel(
     uchar2 uv = *reinterpret_cast<const uchar2*>(pSrcUV);
     
     // Convert 2 pixels
-    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uv.x, uv.y, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uv.x, uv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uv.x, uv.y, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uv.x, uv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
@@ -1323,7 +1114,7 @@ __global__ void Nv16ToRgbPlanarKernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -1340,7 +1131,7 @@ __global__ void Nv16ToRgbPlanarKernel(
         const uint8_t* pUVpx =
             pNv16 + nSurfaceHeight * nNv16Pitch + y * nNv16Pitch + (x & ~1);
         RGB24 rgb =
-            YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1], fullRange);
+            YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1], cc);
         const int idx = y * nWidth + x;
         pRgbp[idx] = rgb.r;
         pRgbp[tailPlane + idx] = rgb.g;
@@ -1356,8 +1147,8 @@ __global__ void Nv16ToRgbPlanarKernel(
     const uint8_t* pSrcUV = pNv16 + nSurfaceHeight * nNv16Pitch + y * nNv16Pitch + x;
     uchar2 uv = *reinterpret_cast<const uchar2*>(pSrcUV);
     
-    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uv.x, uv.y, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uv.x, uv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uv.x, uv.y, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uv.x, uv.y, cc);
     
     int idx = y * nWidth + x;
     *reinterpret_cast<uchar2*>(pRgbp + idx) = make_uchar2(rgb0.r, rgb1.r);
@@ -1380,7 +1171,7 @@ __global__ void P216ToRgb24Kernel(
     int nWidth,
     int nSurfaceHeight,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -1398,7 +1189,7 @@ __global__ void P216ToRgb24Kernel(
             pP216 + nSurfaceHeight * nP216Pitch + y * nP216Pitch);
         const int uvx = x & ~1;
         RGB24 rgb = YuvToRgbForPixel<uint16_t>(pRowY[x], pRowUV[uvx],
-                                               pRowUV[uvx + 1], fullRange);
+                                               pRowUV[uvx + 1], cc);
         uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
         pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
         return;
@@ -1413,8 +1204,8 @@ __global__ void P216ToRgb24Kernel(
     ushort2 uv = *reinterpret_cast<const ushort2*>(pSrcUV);
     
     // Convert
-    RGB24 rgb0 = YuvToRgbForPixel<uint16_t>(yy.x, uv.x, uv.y, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint16_t>(yy.y, uv.x, uv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint16_t>(yy.x, uv.x, uv.y, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint16_t>(yy.y, uv.x, uv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
@@ -1439,7 +1230,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444ToRgb24Kernel(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     // Each thread processes 2 horizontal pixels
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
@@ -1455,7 +1246,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444ToRgb24Kernel(
         uint8_t yVal = *(pY + y * nYuvPitch + x);
         uint8_t uVal = *(pU + y * nYuvPitch + x);
         uint8_t vVal = *(pV + y * nYuvPitch + x);
-        RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, uVal, vVal, fullRange);
+        RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, uVal, vVal, cc);
         uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
         pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
         return;
@@ -1471,8 +1262,8 @@ __global__ void __launch_bounds__(128, 6) Yuv444ToRgb24Kernel(
     uchar2 vv = __ldg(reinterpret_cast<const uchar2*>(pSrcV));
     
     // Convert (each pixel gets its own U, V)
-    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uu.x, vv.x, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uu.y, vv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uu.x, vv.x, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uu.y, vv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
@@ -1491,7 +1282,7 @@ __global__ void Yuv444ToRgbPlanarKernel(
     uint8_t* __restrict__ pRgbp,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -1507,7 +1298,7 @@ __global__ void Yuv444ToRgbPlanarKernel(
         uint8_t yVal = *(pY + y * nYuvPitch + x);
         uint8_t uVal = *(pU + y * nYuvPitch + x);
         uint8_t vVal = *(pV + y * nYuvPitch + x);
-        RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, uVal, vVal, fullRange);
+        RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, uVal, vVal, cc);
         const int idx = y * nWidth + x;
         pRgbp[idx] = rgb.r;
         pRgbp[tailPlane + idx] = rgb.g;
@@ -1525,8 +1316,8 @@ __global__ void Yuv444ToRgbPlanarKernel(
     uchar2 uu = __ldg(reinterpret_cast<const uchar2*>(pSrcU));
     uchar2 vv = __ldg(reinterpret_cast<const uchar2*>(pSrcV));
     
-    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uu.x, vv.x, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uu.y, vv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint8_t>(yy.x, uu.x, vv.x, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint8_t>(yy.y, uu.y, vv.y, cc);
     
     int idx = y * nWidth + x;
     *reinterpret_cast<uchar2*>(pRgbp + idx) = make_uchar2(rgb0.r, rgb1.r);
@@ -1550,7 +1341,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24Kernel(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -1569,7 +1360,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24Kernel(
         const uint16_t* pRowV =
             reinterpret_cast<const uint16_t*>(pV + y * nYuvPitch);
         RGB24 rgb = YuvToRgbForPixel<uint16_t>(pRowY[x], pRowU[x], pRowV[x],
-                                               fullRange);
+                                               cc);
         uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
         pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
         return;
@@ -1585,8 +1376,8 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb24Kernel(
     ushort2 vv = *reinterpret_cast<const ushort2*>(pSrcV);
     
     // Convert
-    RGB24 rgb0 = YuvToRgbForPixel<uint16_t>(yy.x, uu.x, vv.x, fullRange);
-    RGB24 rgb1 = YuvToRgbForPixel<uint16_t>(yy.y, uu.y, vv.y, fullRange);
+    RGB24 rgb0 = YuvToRgbForPixel<uint16_t>(yy.x, uu.x, vv.x, cc);
+    RGB24 rgb1 = YuvToRgbForPixel<uint16_t>(yy.y, uu.y, vv.y, cc);
     
     // Write RGB24 pixels (3 bytes each) directly to avoid uchar3 padding issues
     uint8_t* pDst = pRgb + y * nRgbPitch + x * 3;
@@ -1609,7 +1400,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48Kernel(
     int nRgbPitch,
     int nWidth,
     int nHeight,
-    bool fullRange)
+    YuvToRgbConstants cc)
 {
     int x = (threadIdx.x + blockIdx.x * blockDim.x) * 2;
     int y = threadIdx.y + blockIdx.y * blockDim.y;
@@ -1629,7 +1420,7 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48Kernel(
         const uint16_t* pRowV =
             reinterpret_cast<const uint16_t*>(pV + y * nYuvPitch);
         RGB48 rgb = YuvToRgb48ForPixel<uint16_t>(pRowY[x], pRowU[x], pRowV[x],
-                                                 fullRange);
+                                                 cc);
         uint16_t* pDst = reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
         pDst[0] = rgb.r; pDst[1] = rgb.g; pDst[2] = rgb.b;
         return;
@@ -1643,8 +1434,8 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48Kernel(
     ushort2 uu = *reinterpret_cast<const ushort2*>(pSrcU);
     ushort2 vv = *reinterpret_cast<const ushort2*>(pSrcV);
 
-    RGB48 rgb0 = YuvToRgb48ForPixel<uint16_t>(yy.x, uu.x, vv.x, fullRange);
-    RGB48 rgb1 = YuvToRgb48ForPixel<uint16_t>(yy.y, uu.y, vv.y, fullRange);
+    RGB48 rgb0 = YuvToRgb48ForPixel<uint16_t>(yy.x, uu.x, vv.x, cc);
+    RGB48 rgb1 = YuvToRgb48ForPixel<uint16_t>(yy.y, uu.y, vv.y, cc);
 
     uint16_t* pDst = reinterpret_cast<uint16_t*>(pRgb + y * nRgbPitch) + x * 3;
     pDst[0] = rgb0.r; pDst[1] = rgb0.g; pDst[2] = rgb0.b;
@@ -1654,31 +1445,6 @@ __global__ void __launch_bounds__(128, 6) Yuv444P16ToRgb48Kernel(
 //==============================================================================
 // PUBLIC API FUNCTIONS
 //==============================================================================
-
-/**
- * @brief Initialize color space conversion matrix
- * 
- * @param colorSpace Color space standard (1=BT.709, 6=BT.601, 9=BT.2020, etc.)
- * @param colorRange 0=Limited (TV), 1=Full (PC/JPEG)
- * @param stream CUDA stream
- */
-void initColorSpaceMatrix(int colorSpace, int colorRange, cudaStream_t stream) {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
-}
-
-// Backwards compatible overload
-void initColorSpaceMatrix(int colorSpace, cudaStream_t stream) {
-    SetMatYuv2Rgb(colorSpace, ColorRange_Limited, stream);
-}
-
-void invalidateColorSpaceMatrixCache(cudaStream_t stream) {
-    std::lock_guard<std::mutex> lk(g_matCacheMu);
-    if (stream == g_matCachedStream) {
-        g_matCachedStream = nullptr;
-        g_matCachedMatrix = -1;
-        g_matCachedRange = -1;
-    }
-}
 
 //------------------------------------------------------------------------------
 // NV12 (4:2:0, 8-bit) Launch Functions
@@ -1698,7 +1464,7 @@ void launchNv12ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
 
     // Block geometry is measured-optimal on Ampere: a sweep of
     // {32,64,128,256}x{1,2,4} at 720p/1080p/4K put (32,2) at or within noise of
@@ -1712,7 +1478,7 @@ void launchNv12ToRgb24(
 
     Nv12ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pNv12, nNv12Pitch, pRgb, nRgbPitch, nWidth, nHeight, nHeight, 
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1730,7 +1496,7 @@ void launchNv12ToRgbPlanar(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1740,7 +1506,7 @@ void launchNv12ToRgbPlanar(
     
     Nv12ToRgbPlanarKernel<<<gridDim, blockDim, 0, stream>>>(
         pNv12, nNv12Pitch, pRgbp, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1760,7 +1526,7 @@ void launchNv12ToRgb24Separate(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1770,7 +1536,7 @@ void launchNv12ToRgb24Separate(
     
     Nv12SeparateToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1792,7 +1558,7 @@ void launchP016ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1802,7 +1568,7 @@ void launchP016ToRgb24(
     
     P016ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pP016, nP016Pitch, pRgb, nRgbPitch, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1820,7 +1586,7 @@ void launchP016ToRgb48(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
 
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1830,7 +1596,7 @@ void launchP016ToRgb48(
 
     P016ToRgb48Kernel<<<gridDim, blockDim, 0, stream>>>(
         pP016, nP016Pitch, pRgb, nRgbPitch, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1847,7 +1613,7 @@ void launchP016ToRgbPlanar(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1857,7 +1623,7 @@ void launchP016ToRgbPlanar(
     
     P016ToRgbPlanarKernel<<<gridDim, blockDim, 0, stream>>>(
         pP016, nP016Pitch, pRgbp, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1879,7 +1645,7 @@ void launchNv16ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     // 4:2:2 - UV same height as Y, so only horizontal 2x1 processing
     dim3 blockDim(32, 4);
@@ -1890,7 +1656,7 @@ void launchNv16ToRgb24(
     
     Nv16ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pNv16, nNv16Pitch, pRgb, nRgbPitch, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1907,7 +1673,7 @@ void launchNv16ToRgbPlanar(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1917,7 +1683,7 @@ void launchNv16ToRgbPlanar(
     
     Nv16ToRgbPlanarKernel<<<gridDim, blockDim, 0, stream>>>(
         pNv16, nNv16Pitch, pRgbp, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1939,7 +1705,7 @@ void launchP216ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1949,7 +1715,7 @@ void launchP216ToRgb24(
     
     P216ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pP216, nP216Pitch, pRgb, nRgbPitch, nWidth, nHeight, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -1973,7 +1739,7 @@ void launchYuv444ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -1983,7 +1749,7 @@ void launchYuv444ToRgb24(
     
     Yuv444ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -2002,7 +1768,7 @@ void launchYuv444ToRgbPlanar(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2012,7 +1778,7 @@ void launchYuv444ToRgbPlanar(
     
     Yuv444ToRgbPlanarKernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pU, pV, nYuvPitch, pRgbp, nWidth, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -2036,7 +1802,7 @@ void launchYuv444P16ToRgb24(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2046,7 +1812,7 @@ void launchYuv444P16ToRgb24(
     
     Yuv444P16ToRgb24Kernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -2066,7 +1832,7 @@ void launchYuv444P16ToRgb48(
     int colorRange,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 16);
 
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2076,7 +1842,7 @@ void launchYuv444P16ToRgb48(
 
     Yuv444P16ToRgb48Kernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight,
-        colorRange == ColorRange_Full
+        cc
     );
 }
 
@@ -2166,7 +1932,7 @@ __global__ void Nv12ToBchwNormalizedKernel(
     float* __restrict__ pOutput,
     int nWidth,
     int nHeight,
-    bool fullRange,
+    YuvToRgbConstants cc,
     float3 mean,      // Pre-computed: mean / 255.0
     float3 invStd)    // Pre-computed: 1.0 / (std * 255.0)
 {
@@ -2188,7 +1954,7 @@ __global__ void Nv12ToBchwNormalizedKernel(
                 uint8_t yVal = *(pY + yy * nYPitch + xx);
                 const uint8_t* pUVpx = pUV + (yy / 2) * nUVPitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 const int idx = yy * nWidth + xx;
                 pOutput[0 * tailStride + idx] = (rgb.r * invStd.x) - mean.x;
                 pOutput[1 * tailStride + idx] = (rgb.g * invStd.y) - mean.y;
@@ -2214,10 +1980,10 @@ __global__ void Nv12ToBchwNormalizedKernel(
     uchar2 uv = __ldg(reinterpret_cast<const uchar2*>(pSrcUV));
     
     // Convert 4 pixels
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Normalize and write to BCHW format
     // R plane (C=0)
@@ -2261,7 +2027,7 @@ __global__ void Nv12ToBchwNormalizedFP16Kernel(
     half* __restrict__ pOutput,
     int nWidth,
     int nHeight,
-    bool fullRange,
+    YuvToRgbConstants cc,
     float3 mean,      // Pre-computed: mean / 255.0
     float3 invStd)    // Pre-computed: 1.0 / (std * 255.0)
 {
@@ -2283,7 +2049,7 @@ __global__ void Nv12ToBchwNormalizedFP16Kernel(
                 uint8_t yVal = *(pY + yy * nYPitch + xx);
                 const uint8_t* pUVpx = pUV + (yy / 2) * nUVPitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 const int idx = yy * nWidth + xx;
                 pOutput[0 * tailStride + idx] =
                     __float2half((rgb.r * invStd.x) - mean.x);
@@ -2310,10 +2076,10 @@ __global__ void Nv12ToBchwNormalizedFP16Kernel(
     uchar2 uv = __ldg(reinterpret_cast<const uchar2*>(pSrcUV));
     
     // Convert 4 pixels
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Normalize and write to BCHW format as FP16
     int idx0 = y * nWidth + x;
@@ -2368,7 +2134,7 @@ void launchNv12ToBchwNormalized(
     float3 invStd,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2378,7 +2144,7 @@ void launchNv12ToBchwNormalized(
     
     Nv12ToBchwNormalizedKernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pUV, nYPitch, nUVPitch, pOutput, nWidth, nHeight,
-        colorRange == ColorRange_Full, mean, invStd
+        cc, mean, invStd
     );
 }
 
@@ -2412,7 +2178,7 @@ void launchNv12ToBchwNormalizedFP16(
     float3 invStd,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2422,7 +2188,7 @@ void launchNv12ToBchwNormalizedFP16(
     
     Nv12ToBchwNormalizedFP16Kernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pUV, nYPitch, nUVPitch, pOutput, nWidth, nHeight,
-        colorRange == ColorRange_Full, mean, invStd
+        cc, mean, invStd
     );
 }
 
@@ -2445,7 +2211,7 @@ __global__ void Nv12BatchToBchwKernel(
     int nWidth,
     int nHeight,
     int batchSize,
-    bool fullRange,
+    YuvToRgbConstants cc,
     float3 mean,
     float3 invStd)
 {
@@ -2474,7 +2240,7 @@ __global__ void Nv12BatchToBchwKernel(
                 const uint8_t* pUVpx =
                     pUV[frameIdx] + (yy / 2) * tailUVPitch + (xx & ~1);
                 RGB24 rgb = YuvToRgbForPixel<uint8_t>(yVal, pUVpx[0], pUVpx[1],
-                                                      fullRange);
+                                                      cc);
                 const int idx = yy * nWidth + xx;
                 pTailOut[0 * tailCStride + idx] = (rgb.r * invStd.x) - mean.x;
                 pTailOut[1 * tailCStride + idx] = (rgb.g * invStd.y) - mean.y;
@@ -2498,10 +2264,10 @@ __global__ void Nv12BatchToBchwKernel(
     uchar2 uv = *reinterpret_cast<const uchar2*>(pSrcUV);
     
     // Convert
-    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, fullRange);
-    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, fullRange);
-    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, fullRange);
-    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, fullRange);
+    RGB24 rgb00 = YuvToRgbForPixel<uint8_t>(y0.x, uv.x, uv.y, cc);
+    RGB24 rgb01 = YuvToRgbForPixel<uint8_t>(y0.y, uv.x, uv.y, cc);
+    RGB24 rgb10 = YuvToRgbForPixel<uint8_t>(y1.x, uv.x, uv.y, cc);
+    RGB24 rgb11 = YuvToRgbForPixel<uint8_t>(y1.y, uv.x, uv.y, cc);
     
     // Write normalized BCHW
     int idx0 = y * nWidth + x;
@@ -2544,7 +2310,7 @@ void launchNv12BatchToBchw(
     float3 invStd,
     cudaStream_t stream)
 {
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     
     dim3 blockDim(32, 4);
     dim3 gridDim(
@@ -2555,7 +2321,7 @@ void launchNv12BatchToBchw(
     
     Nv12BatchToBchwKernel<<<gridDim, blockDim, 0, stream>>>(
         pY, pUV, nYPitch, nUVPitch, pOutput, nWidth, nHeight, batchSize,
-        colorRange == ColorRange_Full, mean, invStd
+        cc, mean, invStd
     );
 }
 
@@ -2886,32 +2652,12 @@ void launchNv12ToRgba32Separate(
     int colorSpace, int colorRange,
     cudaStream_t stream)
 {
-    // Configure colorspace - simplified for brevity, relying on template instantation or dynamic pass usually
-    // Assuming Standard Colorspace for now or handled by compilation
-    // But wait, the original calls launchNv12ToRgb24Separate which handles color space internally via templates?
-    // Looking at original code: launchNv12ToRgb24Separate is defined elsewhere?
-    // ...Checking file structure...
-    // The previous view_file didn't show launchNv12ToRgb24Separate definition, only declaration in header maybe?
-    // Wait, I am editing the .cu file.
-    
-    // I will use a simple kernel launch with 'bt709' default or similar if I can't access the logic easily.
-    // Actually, looking at lines 478: YuvToRgbForPixel. It takes y, u, v, fullRange.
-    // It doesn't seem to take color matrix.
-    // I'll assume standard Rec709/Rec601 is handled inside YuvToRgbForPixel specializations.
-    
-    // Re-check YuvToRgbForPixel. Ideally I should follow the existing pattern.
-    // But since I can't see the full file, I'll just implement the kernel launch.
-    
-    // CRITICAL: Initialize the YUV->RGB color conversion matrix before kernel launch!
-    SetMatYuv2Rgb(colorSpace, colorRange, stream);
-    
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, 8);
     dim3 blockDim(32, 4);
     dim3 gridDim((nWidth + 63) / 64, (nHeight + 7) / 8);
     
-    bool full = (colorRange == 1); // ColorRange_Full = 1
-    
     Nv12SeparateToRgba32Kernel<<<gridDim, blockDim, 0, stream>>>(
-        pY, pUV, nYPitch, nUVPitch, pRgba, nRgbaPitch, nWidth, nHeight, full
+        pY, pUV, nYPitch, nUVPitch, pRgba, nRgbaPitch, nWidth, nHeight, cc
     );
 }
 
@@ -2942,18 +2688,10 @@ void launchP016ToRgb24Separate(
     int colorSpace, int colorRange, int bitDepth,
     cudaStream_t stream)
 {
-    if (bitDepth != 10 && bitDepth != 12 && bitDepth != 16)
-        bitDepth = 16;
-    SetMatYuv2RgbScaled(colorSpace, colorRange, bitDepth, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, bitDepth);
     dim3 blockDim(32, 4);
     dim3 gridDim((nWidth + 63) / 64, (nHeight + 7) / 8);
-    bool full = (colorRange == ColorRange_Full);
-    if (bitDepth == 10)
-        P016SeparateToRgb24KernelBD<10><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else if (bitDepth == 12)
-        P016SeparateToRgb24KernelBD<12><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else
-        P016SeparateToRgb24KernelBD<16><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
+    P016SeparateToRgb24KernelBD<<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, cc);
 }
 
 void launchP016ToRgb48Separate(
@@ -2964,18 +2702,10 @@ void launchP016ToRgb48Separate(
     int colorSpace, int colorRange, int bitDepth,
     cudaStream_t stream)
 {
-    if (bitDepth != 10 && bitDepth != 12 && bitDepth != 16)
-        bitDepth = 16;
-    SetMatYuv2RgbScaled(colorSpace, colorRange, bitDepth, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, bitDepth);
     dim3 blockDim(32, 4);
     dim3 gridDim((nWidth + 63) / 64, (nHeight + 7) / 8);
-    bool full = (colorRange == ColorRange_Full);
-    if (bitDepth == 10)
-        P016SeparateToRgb48KernelBD<10><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else if (bitDepth == 12)
-        P016SeparateToRgb48KernelBD<12><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else
-        P016SeparateToRgb48KernelBD<16><<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
+    P016SeparateToRgb48KernelBD<<<gridDim, blockDim, 0, stream>>>(pY, pUV, nYPitch, nUVPitch, pRgb, nRgbPitch, nWidth, nHeight, cc);
 }
 
 void launchYuv444P16ToRgb24BD(
@@ -2984,18 +2714,10 @@ void launchYuv444P16ToRgb24BD(
     int nWidth, int nHeight, int colorSpace, int colorRange, int bitDepth,
     cudaStream_t stream)
 {
-    if (bitDepth != 10 && bitDepth != 12 && bitDepth != 16)
-        bitDepth = 16;
-    SetMatYuv2RgbScaled(colorSpace, colorRange, bitDepth, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, bitDepth);
     dim3 blockDim(32, 4);
     dim3 gridDim((nWidth + 63) / 64, (nHeight + 3) / 4);
-    bool full = (colorRange == ColorRange_Full);
-    if (bitDepth == 10)
-        Yuv444P16ToRgb24KernelBD<10><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else if (bitDepth == 12)
-        Yuv444P16ToRgb24KernelBD<12><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else
-        Yuv444P16ToRgb24KernelBD<16><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
+    Yuv444P16ToRgb24KernelBD<<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, cc);
 }
 
 void launchYuv444P16ToRgb48BD(
@@ -3004,18 +2726,10 @@ void launchYuv444P16ToRgb48BD(
     int nWidth, int nHeight, int colorSpace, int colorRange, int bitDepth,
     cudaStream_t stream)
 {
-    if (bitDepth != 10 && bitDepth != 12 && bitDepth != 16)
-        bitDepth = 16;
-    SetMatYuv2RgbScaled(colorSpace, colorRange, bitDepth, stream);
+    const YuvToRgbConstants cc = yuvToRgbConstants(colorSpace, colorRange, bitDepth);
     dim3 blockDim(32, 4);
     dim3 gridDim((nWidth + 63) / 64, (nHeight + 3) / 4);
-    bool full = (colorRange == ColorRange_Full);
-    if (bitDepth == 10)
-        Yuv444P16ToRgb48KernelBD<10><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else if (bitDepth == 12)
-        Yuv444P16ToRgb48KernelBD<12><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
-    else
-        Yuv444P16ToRgb48KernelBD<16><<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, full);
+    Yuv444P16ToRgb48KernelBD<<<gridDim, blockDim, 0, stream>>>(pY, pU, pV, nYuvPitch, pRgb, nRgbPitch, nWidth, nHeight, cc);
 }
 
 

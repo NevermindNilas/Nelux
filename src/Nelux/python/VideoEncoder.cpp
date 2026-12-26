@@ -26,6 +26,7 @@ extern "C"
 {
 #include <libavutil/buffer.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/rational.h>
 }
@@ -164,6 +165,20 @@ namespace
         return q;
     }
 
+    // The integer dtypes that hold 0-255 levels, as uint8: values outside are
+    // clamped (a bare .to(kUInt8) wrapped int8 -1 to 255 and uint32 256 to
+    // 0). A bool mask is black and white.
+    nelux::Tensor integerLevelsTo8(nelux::Tensor t)
+    {
+        if (t.dtype() == nelux::kUInt8)
+            return t;
+        if (t.dtype() == nelux::kInt64)
+            return t.clamp(0, 255).to(nelux::kUInt8);
+        t = t.dtype() == nelux::kBool ? t.to(nelux::kFloat32) * 255.0f
+                                      : t.to(nelux::kFloat32);
+        return t.clamp(0, 255).to(nelux::kUInt8);
+    }
+
     // Normalize a single-channel tensor to verbatim 8-bit gray samples.
     // Float [0,1] scales to 0-255; a 16-bit source is downscaled uniformly
     // (v*255/65535). Shared by the direct-fill and resized gray paths, which
@@ -174,9 +189,7 @@ namespace
             return (g.to(nelux::kFloat32) * 255.0f).round().clamp(0, 255).to(nelux::kUInt8);
         if (g.scalar_type() == nelux::ScalarType::UInt16)
             return (g.to(nelux::kInt32) * 255 / 65535).clamp(0, 255).to(nelux::kUInt8);
-        if (g.dtype() != nelux::kUInt8)
-            return g.clamp(0, 255).to(nelux::kUInt8);
-        return g;
+        return integerLevelsTo8(g);
     }
 
     // Normalize to full-precision 16-bit gray, returned as int32 in 0-65535
@@ -189,7 +202,11 @@ namespace
             return (g.to(nelux::kFloat32) * 65535.0f).round().clamp(0, 65535).to(nelux::kInt32);
         if (g.dtype() == nelux::kUInt8)
             return g.to(nelux::kInt32) * 257;
-        return g.to(nelux::kInt32).clamp(0, 65535);
+        if (g.dtype() == nelux::kBool)
+            return g.to(nelux::kInt32) * 65535;
+        if (g.scalar_type() == nelux::ScalarType::UInt16)
+            return g.to(nelux::kInt32);
+        return g.to(nelux::kInt64).clamp(0, 65535).to(nelux::kInt32);
     }
 
     // Re-points `f`, whose buffer the codec still shares, at a fresh one from
@@ -234,6 +251,34 @@ namespace
                 .clamp(0, 65535)
                 .to(nelux::kUInt16);
         return (frame.to(nelux::kFloat32) * 255.0f).clamp(0, 255).to(nelux::kUInt8);
+    }
+
+    // An [H,W,4] frame of straight alpha as uint16 on the CPU, its colour
+    // multiplied by alpha.
+    nelux::Tensor premultiplied(nelux::Tensor frame)
+    {
+        if (frame.is_floating_point())
+            frame = normalizeFloatRgb(frame, true).to(nelux::kCPU);
+        else if (frame.scalar_type() == nelux::ScalarType::UInt16)
+            frame = frame.to(nelux::kCPU);
+        else
+            frame = (integerLevelsTo8(frame).to(nelux::kInt32) * 257)
+                        .to(nelux::kUInt16)
+                        .to(nelux::kCPU);
+        frame = frame.contiguous();
+        nelux::Tensor out = nelux::empty(
+            frame.sizes(), nelux::TensorOptions().dtype(nelux::kUInt16).device(nelux::kCPU));
+        const uint16_t* src = frame.data_ptr<uint16_t>();
+        uint16_t* dst = out.data_ptr<uint16_t>();
+        const int64_t n = frame.numel();
+        for (int64_t i = 0; i < n; i += 4)
+        {
+            const uint32_t a = src[i + 3];
+            for (int c = 0; c < 3; ++c)
+                dst[i + c] = static_cast<uint16_t>((src[i + c] * uint64_t(a) + 32767) / 65535);
+            dst[i + 3] = static_cast<uint16_t>(a);
+        }
+        return out;
     }
 
 #ifdef NELUX_ENABLE_CUDA
@@ -379,7 +424,8 @@ struct VideoEncoder::FilterState
     // plane, which a sink frame is not after vflip (negative linesize) or
     // crop (planes inside a larger buffer): those get a copy in the layout
     // av_frame_get_buffer gives. NELUX_FILTER_COMPACT_FRAMES=1 turns it on
-    // for every encoder (the tests' way to run it without a GPU).
+    // for every encoder (the tests' way to run it without a GPU). A gray16le
+    // sink's frame for a float gray encoder is converted into it.
     bool compactCopy = false;
     nelux::Frame compact;
     // The colour description the frames carried before the graph, which the
@@ -394,6 +440,12 @@ struct VideoEncoder::FilterState
 void VideoEncoder::FilterStateDelete::operator()(FilterState* state) const
 {
     delete state;
+}
+
+// A color_range option that means limited, in each of its spellings.
+static bool saysLimited(const std::string& range)
+{
+    return range == "tv" || range == "mpeg" || range == "limited" || range == "1";
 }
 
     //NOTE --- USED HWC
@@ -411,7 +463,9 @@ VideoEncoder::VideoEncoder(const std::string& filename,
                            std::optional<std::pair<int, int>> exactFrameRate,
                            std::map<std::string, std::string> muxerOptions, bool strict,
                            std::optional<std::string> filters,
-                           std::optional<int> encodeWorkers)
+                           std::optional<int> encodeWorkers,
+                           std::optional<std::map<std::string, std::string>> sourceOptions,
+                           std::string sourceSideData)
 {
     if (encodeWorkers && *encodeWorkers < 1)
         throw std::invalid_argument("encode_workers must be at least 1 (None = automatic)");
@@ -442,6 +496,26 @@ VideoEncoder::VideoEncoder(const std::string& filename,
     // construction rather than being silently carried until (never) used.
     resizeFlags_ = nelux::conversion::cpu::swsFlagFromResizeFilter(resizeFilter);
     resizeEnabled_ = resize;
+    std::set<std::string> fromSource;
+    if (sourceOptions)
+        for (const auto& [key, value] : *sourceOptions)
+        {
+            const auto [option, inherited] = extraOptions.try_emplace(key, value);
+            // (Asking for the limited range the frames have asks for nothing.)
+            if (inherited || (key == "color_range" && saysLimited(value) &&
+                              saysLimited(option->second)))
+                fromSource.insert(key);
+        }
+    // As an AVOption it would open the codec for other frames than it is sent.
+    if (const auto option = extraOptions.find("pixel_format"); option != extraOptions.end())
+    {
+        if (pixelFormat && *pixelFormat != option->second)
+            throw std::invalid_argument("pixel_format=\"" + *pixelFormat +
+                                        "\" and options={\"pixel_format\": \"" +
+                                        option->second + "\"} contradict each other");
+        pixelFormat = option->second;
+        extraOptions.erase(option);
+    }
     const bool explicitPngCompression =
         extraOptions.count("compression_level") || extraOptions.count("pred");
 
@@ -453,6 +527,9 @@ VideoEncoder::VideoEncoder(const std::string& filename,
     properties.muxerOptions = std::move(muxerOptions);
     properties.strict = strict;
     properties.encodeWorkers = encodeWorkers.value_or(0);
+    properties.decodedFrames = sourceOptions.has_value();
+    properties.sourceOptions = std::move(fromSource);
+    properties.sourceSideData = std::move(sourceSideData);
 #ifdef NELUX_ENABLE_CUDA
     // RGB frames reach NVENC through the GPU convert in device 0's primary
     // context (encodeCpuFrameOnGpu), so NVENC opens in that context rather
@@ -476,11 +553,17 @@ VideoEncoder::VideoEncoder(const std::string& filename,
     filterSource.width = properties.width;
     filterSource.height = properties.height;
     filterSource.frameRate = properties.frameRate;
-    filterSource.colorspace = properties.colorspace;
-    filterSource.range = properties.colorRange;
     const auto probeFilters = [&]
     {
         filterSource.format = properties.pixelFormat;
+        nelux::Encoder::EncodingProperties tags = properties;
+        nelux::Encoder::settleColour(tags, avcodec_find_encoder_by_name(tags.codec.c_str()),
+                                     nelux::inferContainerFormatForFile(filename).c_str(),
+                                     nullptr);
+        // The matrix the samples are made with, which an untagged file
+        // leaves unsaid.
+        filterSource.colorspace = tags.conversionMatrix;
+        filterSource.range = tags.colorRange;
         const EncoderFilterGraph probe =
             buildEncoderFilterGraph(*filters, filterSource, properties.pixelFormat);
         if (probe.frameRate.num <= 0 || probe.frameRate.den <= 0)
@@ -507,11 +590,10 @@ VideoEncoder::VideoEncoder(const std::string& filename,
     {
         // Opening the codec takes 30-150 ms for NVENC, about 350 ms for
         // libsvtav1 at 4K and 550 ms for h264_qsv, all of which stalled every
-        // other Python thread. Nothing in it needs the GIL: a Python
-        // destination's header write takes it back in writeDestination. The
-        // release ends with this scope, so a throw reacquires it before the
-        // members (destination_) are destroyed. Guarded as underEncoderLock
-        // is: releasing a GIL this thread does not hold is UB.
+        // other Python thread. Nothing in it needs the GIL. The release ends
+        // with this scope, so a throw reacquires it before the members
+        // (destination_) are destroyed. Guarded as underEncoderLock is:
+        // releasing a GIL this thread does not hold is UB.
         //
         // Except libsvtav1: its open runs with the process's fd 2 pointed at
         // NUL (ScopedStderrSilence, for SVT's banner), and any other Python
@@ -522,27 +604,6 @@ VideoEncoder::VideoEncoder(const std::string& filename,
             nogil.emplace();
         encoder = std::make_unique<nelux::Encoder>(filename, properties, memoryOutput_,
                                                    outputSink_);
-    };
-    // Closes an encoder that will not be used and takes its file with it.
-    // No frame was written, so the header has not gone out either: abandon()
-    // keeps a caller's own stream empty, where a plain close would write a
-    // header and a trailer ahead of the encoder opened next.
-    const auto discardEncoder = [&]
-    {
-        {
-            std::optional<pybind11::gil_scoped_release> nogil;
-            if (PyGILState_Check())
-                nogil.emplace();
-            encoder->abandon();
-            encoder.reset();
-        }
-        if (!memoryOutput_ && !destination_)
-        {
-            // Nelux paths are UTF-8; a narrow path is read in the ANSI code
-            // page on Windows and would miss (or name another file).
-            std::error_code ignored;
-            std::filesystem::remove(pathFromUtf8(filename), ignored);
-        }
     };
     openEncoder();
     if (filtered && encoder->Properties().pixelFormat != properties.pixelFormat)
@@ -556,19 +617,11 @@ VideoEncoder::VideoEncoder(const std::string& filename,
         const int openedHeight = properties.height;
         const AVRational openedRate = properties.frameRate;
         properties.pixelFormat = encoder->Properties().pixelFormat;
-        try
-        {
-            probeFilters();
-        }
-        catch (...)
-        {
-            discardEncoder();
-            throw;
-        }
+        probeFilters();
         if (properties.width != openedWidth || properties.height != openedHeight ||
             av_cmp_q(properties.frameRate, openedRate) != 0)
         {
-            discardEncoder();
+            encoder.reset();
             openEncoder();
         }
     }
@@ -589,27 +642,18 @@ VideoEncoder::VideoEncoder(const std::string& filename,
         // writes (the opened pixel format, matrix and range) and ending in
         // that same format, so the codec gets what it was opened for.
         filterSource.format = outputPixelFormat;
-        filterSource.colorspace = props.colorspace;
+        filterSource.colorspace = props.conversionMatrix;
         filterSource.range = props.colorRange;
         std::unique_ptr<FilterState, FilterStateDelete> state(new FilterState);
-        try
-        {
-            state->graph = buildEncoderFilterGraph(*filters, filterSource, outputPixelFormat);
-            const EncoderFilterGraph& g = state->graph;
-            if (g.width != props.width || g.height != props.height ||
-                g.format != outputPixelFormat || av_cmp_q(g.frameRate, props.frameRate) != 0)
-                throw std::runtime_error(
-                    "filters '" + *filters + "' give " + std::to_string(g.width) + "x" +
-                    std::to_string(g.height) + " frames for " + pixelFormatName() +
-                    " input, not the " + std::to_string(props.width) + "x" +
-                    std::to_string(props.height) + " the encoder was opened with");
-        }
-        catch (...)
-        {
-            state.reset();
-            discardEncoder();
-            throw;
-        }
+        state->graph = buildEncoderFilterGraph(*filters, filterSource, outputPixelFormat);
+        const EncoderFilterGraph& g = state->graph;
+        if (g.width != props.width || g.height != props.height ||
+            av_cmp_q(g.frameRate, props.frameRate) != 0)
+            throw std::runtime_error(
+                "filters '" + *filters + "' give " + std::to_string(g.width) + "x" +
+                std::to_string(g.height) + " frames for " + pixelFormatName() +
+                " input, not the " + std::to_string(props.width) + "x" +
+                std::to_string(props.height) + " the encoder was opened with");
         state->encoderTimeBase = encoder->videoTimeBase();
         const char* forceCompact = std::getenv("NELUX_FILTER_COMPACT_FRAMES");
         const AVCodec* opened = avcodec_find_encoder_by_name(props.codec.c_str());
@@ -619,6 +663,22 @@ VideoEncoder::VideoEncoder(const std::string& filename,
             (forceCompact && forceCompact[0] == '1');
         filter_ = std::move(state);
     }
+
+    // A colour option the file cannot say would show as wrong colours in the
+    // readers; the log is off by default, so it is a Python warning. Before
+    // the output is opened: where warnings are errors, a file already there
+    // stays as it is.
+    if (PyGILState_Check())
+        for (const std::string& message : encoder->colourWarnings())
+            if (PyErr_WarnEx(PyExc_RuntimeWarning, message.c_str(), 2) < 0)
+                throw pybind11::error_already_set();
+    {
+        std::optional<pybind11::gil_scoped_release> nogil;
+        if (PyGILState_Check())
+            nogil.emplace();
+        encoder->openOutputFile();
+    }
+
     // A plain still-image path cannot use image2's numbered multi-frame
     // output. Keep its one frame on the caller thread instead of creating the
     // video fan-out pool (several AVFrames and five threads for one image).
@@ -750,8 +810,17 @@ nelux::Encoder::EncodingProperties VideoEncoder::inferEncodingProperties(
     }
     else
     {
-        props.pixelFormat = AV_PIX_FMT_YUV420P;
+        // An image file of these two holds RGB unless asked otherwise, as
+        // ffmpeg writes it. Both also take yuv420p, so the fallback that
+        // gives png and bmp their RGB never ran for them.
+        const bool rgbImage = (props.codec == "tiff" || props.codec == "jpeg2000") &&
+                              nelux::inferContainerFormatForFile(filename) == "image2";
+        props.pixelFormat = rgbImage ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_YUV420P;
     }
+    props.requestedPixelFormat = props.pixelFormat;
+    // Matrix, range, primaries and transfer are left open here: they depend
+    // on the pixel format the codec ends up with (Encoder::settleColour).
+    props.conversionHeight = props.height;
 
     // NVENC-specific options
     props.preset = preset.value_or(-1);  // -1 means use default
@@ -780,44 +849,6 @@ nelux::Encoder::EncodingProperties VideoEncoder::inferEncodingProperties(
         extraOptions.try_emplace("threads", "1");
     }
     props.extraOptions = std::move(extraOptions);
-
-    // Auto-pick colorspace from resolution for video. A standalone JPEG uses
-    // JFIF's BT.601 YCbCr matrix at every size: image2 carries no BT.709
-    // video tag, so choosing 709 for an HD JPEG visibly shifts its colors
-    // when image readers decode it as 601.
-    if (props.colorspace == AVCOL_SPC_UNSPECIFIED)
-    {
-        const bool jpegImage = props.codec == "mjpeg" &&
-                               nelux::inferContainerFormatForFile(filename) == "image2";
-        if (props.height > 576 && !jpegImage)
-        {
-            props.colorspace = AVCOL_SPC_BT709;
-            props.colorPrimaries = AVCOL_PRI_BT709;
-            props.colorTrc = AVCOL_TRC_BT709;
-        }
-        else
-        {
-            props.colorspace = AVCOL_SPC_BT470BG;
-            props.colorPrimaries = AVCOL_PRI_BT470BG;
-            props.colorTrc = AVCOL_TRC_BT709;
-        }
-    }
-
-    // Range follows pixfmt. YUVJ* and grayscale imply full range (JPEG); rest
-    // is limited. Grayscale is treated as a data plane (depth maps, masks): its
-    // values are stored verbatim/full-range, not squeezed into video luma's
-    // 16-235, so a round-trip is exact rather than BT.601-compressed.
-    if (props.colorRange == AVCOL_RANGE_UNSPECIFIED)
-    {
-        const bool isFullRangePixFmt =
-            (props.pixelFormat == AV_PIX_FMT_YUVJ420P ||
-             props.pixelFormat == AV_PIX_FMT_YUVJ422P ||
-             props.pixelFormat == AV_PIX_FMT_YUVJ444P ||
-             props.pixelFormat == AV_PIX_FMT_YUVJ440P ||
-             props.pixelFormat == AV_PIX_FMT_YUVJ411P ||
-             isGrayVerbatimPixfmt(props.pixelFormat));
-        props.colorRange = isFullRangePixFmt ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    }
 
     return props;
 }
@@ -1050,47 +1081,6 @@ void VideoEncoder::encodeFrameLocked(nelux::Tensor& frame)
         return;
     }
 
-    // Grayscale input: replicate the single luma channel into a fresh 3-channel
-    // RGB tensor so the rest of the pipeline is unchanged (R==G==B). Uses only
-    // .to()/.contiguous()/nelux::empty plus a raw byte fill (no torch reshape/
-    // expand/repeat) to keep the interleave explicit and cheap. The result is a
-    // CPU tensor, so a grayscale frame handed to an NVENC encoder takes the
-    // CPU-stage -> hwupload path instead of the zero-copy GPU path; RGB input
-    // keeps the fast path.
-    if (grayInput)
-    {
-        nelux::Tensor g = frame;
-        if (g.device().is_cuda())
-            g = g.to(nelux::kCPU);
-        // is_floating_point(), for the same reason as the colour path below:
-        // a kFloat16/kFloat32 list sends float64 and bfloat16 to the truncating
-        // .to(kUInt8) catch-all, which turns a [0,1] tensor into an all-black
-        // frame.
-        if (g.is_floating_point())
-            g = (g.to(nelux::kFloat32) * 255.0f).clamp(0, 255).to(nelux::kUInt8);
-        else if (g.scalar_type() == nelux::ScalarType::UInt16)
-            g = (g.to(nelux::kFloat32) / 257.0f).clamp(0, 255).to(nelux::kUInt8);
-        else if (g.dtype() != nelux::kUInt8)
-            g = g.to(nelux::kUInt8);
-        if (!g.is_contiguous())
-            g = g.contiguous();
-
-        nelux::Tensor rgb = nelux::empty(
-            {inH, inW, 3},
-            nelux::TensorOptions().dtype(nelux::kUInt8).device(nelux::kCPU));
-        const uint8_t* src = g.data_ptr<uint8_t>();
-        uint8_t* dst = rgb.data_ptr<uint8_t>();
-        const int64_t n = static_cast<int64_t>(inW) * inH;
-        for (int64_t i = 0; i < n; ++i)
-        {
-            const uint8_t v = src[i];
-            dst[3 * i + 0] = v;
-            dst[3 * i + 1] = v;
-            dst[3 * i + 2] = v;
-        }
-        frame = rgb;
-    }
-
     // How much precision the destination can hold, and whether the caller
     // actually supplied it. Decided once for every path, CUDA and CPU alike:
     // an NVENC branch that used to narrow on its own made a .cuda() tensor
@@ -1104,7 +1094,61 @@ void VideoEncoder::encodeFrameLocked(nelux::Tensor& frame)
     const bool deepDest = outDesc && outDesc->comp[0].depth > 8;
     const bool deepSource = frame.is_floating_point() ||
                             frame.scalar_type() == nelux::ScalarType::UInt16;
-    const bool deep = deepDest && deepSource;
+    bool deep = deepDest && deepSource; // or set below, premultiplying
+
+    // Grayscale input: replicate the single luma channel into a fresh 3-channel
+    // RGB tensor so the rest of the pipeline is unchanged (R==G==B), 16-bit
+    // where a colour frame would be. Uses only
+    // .to()/.contiguous()/nelux::empty plus a raw fill (no torch reshape/
+    // expand/repeat) to keep the interleave explicit and cheap. The result is a
+    // CPU tensor, so a grayscale frame handed to an NVENC encoder takes the
+    // CPU-stage -> hwupload path instead of the zero-copy GPU path; RGB input
+    // keeps the fast path.
+    if (grayInput)
+    {
+        nelux::Tensor g = frame;
+        if (g.device().is_cuda())
+            g = g.to(nelux::kCPU);
+        const int64_t n = static_cast<int64_t>(inW) * inH;
+        const auto replicate = [n](const auto* src, auto* dst, const auto& level)
+        {
+            for (int64_t i = 0; i < n; ++i)
+                dst[3 * i + 0] = dst[3 * i + 1] = dst[3 * i + 2] = level(src[i]);
+        };
+        nelux::Tensor rgb = nelux::empty(
+            {inH, inW, 3}, nelux::TensorOptions()
+                               .dtype(deep ? nelux::kUInt16 : nelux::kUInt8)
+                               .device(nelux::kCPU));
+        if (deep)
+        {
+            g = normalizeGrayTo16(g).to(nelux::kUInt16).contiguous();
+            // swscale's 16-bit white is 65283 on the way to luma: 65535 would
+            // come out as 943 of 1023, past the 940 of limited range.
+            const bool luma = !(outDesc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_XYZ));
+            const uint16_t* levels = g.data_ptr<uint16_t>();
+            if (luma)
+                replicate(levels, rgb.data_ptr<uint16_t>(), [](uint32_t v)
+                          { return static_cast<uint16_t>((v * 65283u + 32767u) / 65535u); });
+            else
+                replicate(levels, rgb.data_ptr<uint16_t>(), [](uint16_t v) { return v; });
+        }
+        else
+        {
+            // is_floating_point(), for the same reason as the colour path
+            // below: a kFloat16/kFloat32 list sends float64 and bfloat16 to
+            // the integer catch-all, which turns a [0,1] tensor into an
+            // all-black frame.
+            if (g.is_floating_point())
+                g = normalizeFloatRgb(g, false);
+            else if (g.scalar_type() == nelux::ScalarType::UInt16)
+                g = (g.to(nelux::kFloat32) / 257.0f).clamp(0, 255).to(nelux::kUInt8);
+            else
+                g = integerLevelsTo8(g);
+            g = g.contiguous();
+            replicate(g.data_ptr<uint8_t>(), rgb.data_ptr<uint8_t>(), [](uint8_t v) { return v; });
+        }
+        frame = rgb;
+    }
 
     // A 4-channel [H,W,4] input carries alpha. It is what makes ProRes 4444 /
     // 4444 XQ (yuva444p10le) reachable: swscale copies the alpha plane straight
@@ -1114,6 +1158,15 @@ void VideoEncoder::encodeFrameLocked(nelux::Tensor& frame)
     // [inH,inW,3] in both modes, so the element-count test stays unambiguous.)
     const int srcChannels =
         (frame.numel() == static_cast<int64_t>(inW) * inH * 4) ? 4 : 3;
+    if (srcChannels == 4 && encoder->wantsPremultipliedAlpha())
+    {
+        // OpenEXR colour is multiplied by its alpha, and exr is the only
+        // codec here that takes nothing else: its readers showed straight
+        // colour too bright. At 16 bits, before the half or float samples
+        // are made and before any resize.
+        frame = premultiplied(frame.reshape({inH, inW, 4}));
+        deep = true;
+    }
     const AVPixelFormat srcFmt =
         (srcChannels == 4) ? (deep ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA)
                            : (deep ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24);
@@ -1180,17 +1233,9 @@ void VideoEncoder::encodeFrameLocked(nelux::Tensor& frame)
     {
         frame = (frame.to(nelux::kFloat32) / 257.0f).clamp(0, 255).to(nelux::kUInt8);
     }
-    else if (frame.dtype() == nelux::kInt16 || frame.dtype() == nelux::kInt32)
+    else
     {
-        frame = frame.to(nelux::kFloat32).clamp(0, 255).to(nelux::kUInt8);
-    }
-    else if (frame.dtype() == nelux::kInt64)
-    {
-        frame = frame.clamp(0, 255).to(nelux::kUInt8);
-    }
-    else if (frame.dtype() != nelux::kUInt8)
-    {
-        frame = frame.to(nelux::kUInt8);
+        frame = integerLevelsTo8(frame);
     }
 
     if (!loadRows && !frame.is_contiguous())
@@ -1527,6 +1572,7 @@ void VideoEncoder::encodeStillImageDirect(nelux::Tensor& frame,
         props.extraOptions["pred"] = "none";
         encoder = std::make_unique<nelux::Encoder>(outputPath_, props, memoryOutput_,
                                                    outputSink_);
+        encoder->openOutputFile();
         props = encoder->Properties();
         outputPixelFormat = props.pixelFormat;
     }
@@ -1591,12 +1637,39 @@ void VideoEncoder::encodeStillImageDirect(nelux::Tensor& frame,
         throw std::runtime_error("Failed to encode still image");
 }
 
+static void storeGrayFloat(uint8_t* to, float value, bool bigEndian)
+{
+    uint8_t bytes[4];
+    std::memcpy(bytes, &value, 4);
+    if (bigEndian)
+        std::reverse(bytes, bytes + 4);
+    std::memcpy(to, bytes, 4);
+}
+
+// Gray16le into grayf32: the values over the maximum. (libswscale would write
+// them into 16..235.)
+static void gray16ToFloat(const AVFrame* src, AVFrame* dst)
+{
+    const bool bigEndian = dst->format == AV_PIX_FMT_GRAYF32BE;
+    for (int r = 0; r < dst->height; ++r)
+    {
+        const uint8_t* in = src->data[0] + static_cast<ptrdiff_t>(r) * src->linesize[0];
+        uint8_t* out = dst->data[0] + static_cast<ptrdiff_t>(r) * dst->linesize[0];
+        for (int c = 0; c < dst->width; ++c)
+            storeGrayFloat(out + static_cast<size_t>(c) * 4,
+                           AV_RL16(in + static_cast<size_t>(c) * 2) / 65535.0f, bigEndian);
+    }
+}
+
 void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
                                       bool grayInput)
 {
-    const AVPixelFormat pf = outputPixelFormat;
-    const bool is16 = (pf == AV_PIX_FMT_GRAY16LE || pf == AV_PIX_FMT_GRAY16BE);
+    const AVPixelFormat pf = filter_ ? filter_->graph.srcFormat : outputPixelFormat;
+    // Float output is resampled at 16 bits, then divided by the maximum.
+    const bool isFloat = isGrayFloat(pf);
+    const bool is16 = isFloat || pf == AV_PIX_FMT_GRAY16LE || pf == AV_PIX_FMT_GRAY16BE;
     const bool isBE = (pf == AV_PIX_FMT_GRAY16BE);
+    const AVPixelFormat scaledTo = isFloat ? AV_PIX_FMT_GRAY16LE : pf;
 
     // Precondition: called only from encodeFrameLocked, i.e. with lifecycleMu_
     // held exclusively and the GIL already dropped. That is what serialises the
@@ -1626,6 +1699,32 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
     uint8_t* dst = f.getData(0);
     const int stride = f.getLineSize(0);
 
+    nelux::Frame scaled16;
+    if (isFloat && (inW != width || inH != height))
+    {
+        scaled16.get()->format = scaledTo;
+        scaled16.get()->width = width;
+        scaled16.get()->height = height;
+        scaled16.allocateBuffer(32);
+    }
+    // Where the converter below writes, and what follows it for float output.
+    nelux::Frame& converted = scaled16.get()->buf[0] ? scaled16 : f;
+    const auto finishFloat = [&]
+    {
+        if (scaled16.get()->buf[0])
+            gray16ToFloat(scaled16.get(), f.get());
+    };
+
+    if (isFloat && inW == width && inH == height)
+    {
+        fillGrayFloat(f.get(), frame, grayInput);
+        if (filter_)
+            runFilters(*encoder, f.get());
+        else
+            encoder->encodeFrame(f);
+        return;
+    }
+
     if (grayInput && (inW != width || inH != height))
     {
         // Resized single-channel path (resize=True with a different input
@@ -1653,9 +1752,10 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
         if (!grayRgbConverter_)
             grayRgbConverter_ =
                 std::make_unique<nelux::conversion::cpu::RGBToAutoConverter>(
-                    width, height, pf, AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_JPEG,
+                    width, height, scaledTo, AVCOL_SPC_BT470BG, AVCOL_RANGE_JPEG,
                     inW, inH, resizeFlags_);
-        grayRgbConverter_->convert(f, g.data_ptr(), srcGrayFmt);
+        grayRgbConverter_->convert(converted, g.data_ptr(), srcGrayFmt);
+        finishFloat();
         if (filter_)
             runFilters(*encoder, f.get());
         else
@@ -1715,7 +1815,12 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
         // documented 0-255 levels.
         nelux::Tensor rgb = frame;
         bool deepRgb = false;
-        if (rgb.is_floating_point())
+        if (rgb.is_floating_point() && isGrayFloat(outputPixelFormat))
+        {
+            rgb = normalizeFloatRgb(rgb, true);
+            deepRgb = true;
+        }
+        else if (rgb.is_floating_point())
             rgb = (rgb.to(nelux::kFloat32) * 255.0f).clamp(0, 255).to(nelux::kUInt8);
         else if (rgb.scalar_type() == nelux::ScalarType::UInt16)
         {
@@ -1724,8 +1829,8 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
             else
                 rgb = (rgb.to(nelux::kFloat32) / 257.0f).clamp(0, 255).to(nelux::kUInt8);
         }
-        else if (rgb.dtype() != nelux::kUInt8)
-            rgb = rgb.clamp(0, 255).to(nelux::kUInt8);
+        else
+            rgb = integerLevelsTo8(rgb);
         const int64_t ch =
             (rgb.numel() == static_cast<int64_t>(inW) * inH * 4) ? 4 : 3;
         rgb = rgb.reshape({inH, inW, ch}).contiguous();
@@ -1762,20 +1867,61 @@ void VideoEncoder::encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH,
         if (!grayRgbConverter_)
             grayRgbConverter_ =
                 std::make_unique<nelux::conversion::cpu::RGBToAutoConverter>(
-                    width, height, pf, AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_JPEG,
+                    width, height, scaledTo, AVCOL_SPC_BT470BG, AVCOL_RANGE_JPEG,
                     inW, inH, resizeFlags_);
         // convert() rebuilds its cached context when the source format changes,
         // so a session mixing 3- and 4-channel frames stays correct.
         grayRgbConverter_->convert(
-            f, rgb.data_ptr(),
+            converted, rgb.data_ptr(),
             deepRgb ? (ch == 4 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGB48LE)
                     : (ch == 4 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24));
+        finishFloat();
     }
 
     if (filter_)
         runFilters(*encoder, f.get());
     else
         encoder->encodeFrame(f);
+}
+
+void VideoEncoder::fillGrayFloat(AVFrame* out, nelux::Tensor frame, bool grayInput)
+{
+    const int64_t channels =
+        grayInput ? 1 : (frame.numel() == static_cast<int64_t>(width) * height * 4 ? 4 : 3);
+    frame = frame.reshape({height, width, channels});
+    // Integers by the maximum of their depth. A color int16/int32/int64 or
+    // bool frame holds 0-255 levels, a gray one 0-65535, as for the integer
+    // gray formats.
+    float scale = 1.0f;
+    if (!frame.is_floating_point())
+    {
+        if (frame.scalar_type() == nelux::ScalarType::UInt16)
+            scale = 1.0f / 65535.0f;
+        else if (frame.dtype() == nelux::kUInt8 || !grayInput)
+        {
+            frame = integerLevelsTo8(frame);
+            scale = 1.0f / 255.0f;
+        }
+        else
+        {
+            frame = normalizeGrayTo16(frame);
+            scale = 1.0f / 65535.0f;
+        }
+    }
+    frame = (frame.to(nelux::kFloat32) * scale).clamp(0, 1).contiguous();
+    const float* src = frame.data_ptr<float>();
+    const bool bigEndian = out->format == AV_PIX_FMT_GRAYF32BE;
+    for (int r = 0; r < height; ++r)
+    {
+        uint8_t* row = out->data[0] + static_cast<ptrdiff_t>(r) * out->linesize[0];
+        for (int c = 0; c < width; ++c, src += channels)
+        {
+            // The BT.601 weights of the other gray formats.
+            const float y = channels == 1 ? src[0]
+                                          : 0.299f * src[0] + 0.587f * src[1] + 0.114f * src[2];
+            storeGrayFloat(row + static_cast<size_t>(c) * 4, y, bigEndian);
+        }
+    }
 }
 
 void VideoEncoder::startEncodeWorkersIfNeeded()
@@ -1980,7 +2126,7 @@ void VideoEncoder::pinYuvPool()
 std::unique_ptr<nelux::conversion::cpu::RGBToAutoConverter> VideoEncoder::makeConverter() const
 {
     return std::make_unique<nelux::conversion::cpu::RGBToAutoConverter>(
-        width, height, outputPixelFormat, props.colorspace, props.colorRange, srcWidth_,
+        width, height, outputPixelFormat, props.conversionMatrix, props.colorRange, srcWidth_,
         srcHeight_, resizeFlags_);
 }
 
@@ -2192,7 +2338,7 @@ void VideoEncoder::runFilters(nelux::Encoder& enc, AVFrame* frame)
             ~Unref() { av_frame_unref(frame); }
         } unref{out};
         if (out->width != encodedWidth_ || out->height != encodedHeight_ ||
-            out->format != outputPixelFormat)
+            out->format != f.graph.format)
             throw std::runtime_error(
                 "filters: the graph's output changed to " + std::to_string(out->width) + "x" +
                 std::to_string(out->height) + " mid-stream; the encoder was opened for " +
@@ -2223,14 +2369,14 @@ void VideoEncoder::runFilters(nelux::Encoder& enc, AVFrame* frame)
         out->color_primaries = f.primaries;
         out->color_trc = f.trc;
         out->color_range = f.range;
-        if (f.compactCopy)
+        if (f.compactCopy || out->format != outputPixelFormat)
         {
             AVFrame* c = f.compact.get();
             if (!c->buf[0] || !av_frame_is_writable(c) || c->width != out->width ||
-                c->height != out->height || c->format != out->format)
+                c->height != out->height || c->format != outputPixelFormat)
             {
                 av_frame_unref(c);
-                c->format = out->format;
+                c->format = outputPixelFormat;
                 c->width = out->width;
                 c->height = out->height;
                 if (av_frame_get_buffer(c, 0) < 0)
@@ -2239,7 +2385,12 @@ void VideoEncoder::runFilters(nelux::Encoder& enc, AVFrame* frame)
             // copy_props appends side data: the reused frame must drop the
             // previous frame's first, or it grows with every frame.
             av_frame_side_data_free(&c->side_data, &c->nb_side_data);
-            if (av_frame_copy(c, out) < 0 || av_frame_copy_props(c, out) < 0)
+            int copied = 0;
+            if (out->format == c->format)
+                copied = av_frame_copy(c, out);
+            else // the gray16le of a float gray output
+                gray16ToFloat(out, c);
+            if (copied < 0 || av_frame_copy_props(c, out) < 0)
                 throw std::runtime_error("filters: could not copy a filtered frame");
             if (!enc.encodeFrame(f.compact))
                 throw std::runtime_error("Failed to encode a filtered frame");
@@ -2378,7 +2529,7 @@ VideoEncoder::gpuConverterFor(AVPixelFormat srcFmt, bool needCpuBytes, cudaStrea
         using Key = std::tuple<int, int, int, int, int, int, int, int, int>;
         static std::mutex verdictMutex;
         static std::map<Key, bool> verdicts;
-        const Key key{srcFmt,           outputPixelFormat, width,   height, props.colorspace,
+        const Key key{srcFmt,           outputPixelFormat, width,   height, props.conversionMatrix,
                       props.colorRange, resizeFlags_,      ccMajor, ccMinor};
         e.tested = true;
         {
@@ -2391,7 +2542,7 @@ VideoEncoder::gpuConverterFor(AVPixelFormat srcFmt, bool needCpuBytes, cudaStrea
             }
         }
         nelux::conversion::cpu::RGBToAutoConverter cpu(
-            width, height, outputPixelFormat, props.colorspace, props.colorRange, 0, 0,
+            width, height, outputPixelFormat, props.conversionMatrix, props.colorRange, 0, 0,
             resizeFlags_);
         // The CPU path writes sws_scale's bytes: its AVX2 kernel stands in
         // only where a probe proved it does. Without a verdict yet (the usual
@@ -2451,9 +2602,9 @@ VideoEncoder::gpuConverterFor(AVPixelFormat srcFmt, bool needCpuBytes, cudaStrea
     GpuConverterEntry e;
     e.srcFmt = srcFmt;
     if (RgbToYuvExactConverter::supported(width, height, srcFmt, outputPixelFormat,
-                                          props.colorspace, props.colorRange))
+                                          props.conversionMatrix, props.colorRange))
         e.conv = std::make_unique<RgbToYuvExactConverter>(
-            width, height, srcFmt, outputPixelFormat, props.colorspace, props.colorRange, stream);
+            width, height, srcFmt, outputPixelFormat, props.conversionMatrix, props.colorRange, stream);
     gpuConverters_.push_back(std::move(e));
     return usable(gpuConverters_.back());
 }
@@ -2892,7 +3043,7 @@ bool VideoEncoder::encodeCpuFrameOnGpu(const nelux::Tensor& frame,
         if (known == gpuConverters_.end())
         {
             if (!RgbToYuvExactConverter::supported(width, height, srcFmt, outputPixelFormat,
-                                                   props.colorspace, props.colorRange))
+                                                   props.conversionMatrix, props.colorRange))
             {
                 GpuConverterEntry none; // cached, as gpuConverterFor would
                 none.srcFmt = srcFmt;

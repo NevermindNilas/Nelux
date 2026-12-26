@@ -3,6 +3,7 @@
 // VideoEncoder drives it on its submit thread.
 #include "python/EncoderFilters.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 extern "C"
@@ -107,9 +108,63 @@ bool filterIsHardware(const AVFilter* f)
     return false;
 }
 
-EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
-                                           const EncoderFilterSource& source,
-                                           AVPixelFormat outFormat)
+// swscale fills the neutral chroma of a gray picture without the shift of
+// the formats that keep their bits at the top (p010, p012, yuv444p10msb):
+// green blacks and pink whites at full range. The same layout with the bits
+// at the bottom converts right, and from it to the shifted one is exact.
+// AV_PIX_FMT_NONE for a format that is not such a one.
+static AVPixelFormat unshiftedTwin(AVPixelFormat fmt)
+{
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(fmt);
+    if (!negotiatesColor(fmt) || !d->comp[0].shift || (d->flags & AV_PIX_FMT_FLAG_BE))
+        return AV_PIX_FMT_NONE;
+    const AVPixFmtDescriptor* t = nullptr;
+    while ((t = av_pix_fmt_desc_next(t)))
+    {
+        const AVPixelFormat id = av_pix_fmt_desc_get_id(t);
+        if (negotiatesColor(id) && t->nb_components == d->nb_components &&
+            t->comp[0].depth == d->comp[0].depth && !t->comp[0].shift &&
+            t->log2_chroma_w == d->log2_chroma_w && t->log2_chroma_h == d->log2_chroma_h &&
+            !(t->flags & AV_PIX_FMT_FLAG_BE) && av_pix_fmt_count_planes(id) == 3)
+            return id;
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+// Does the scaler libavfilter put in front of `format` read gray?
+static bool convertsFromGray(const AVFilterContext* format)
+{
+    const AVFilterContext* scale = format->nb_inputs ? format->inputs[0]->src : nullptr;
+    if (!scale || std::strcmp(scale->filter->name, "scale") || !scale->nb_inputs)
+        return false;
+    const AVPixFmtDescriptor* d =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(scale->inputs[0]->format));
+    return d && d->nb_components < 3 && !(d->flags & AV_PIX_FMT_FLAG_PAL);
+}
+
+static bool isFloatGray(int fmt)
+{
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(fmt));
+    return d && d->nb_components < 3 && (d->flags & AV_PIX_FMT_FLAG_FLOAT);
+}
+
+// Does a filter turn float gray into another format, or another into it?
+static bool convertsFloatGray(const AVFilterGraph* graph)
+{
+    for (unsigned i = 0; i < graph->nb_filters; ++i)
+    {
+        const AVFilterContext* f = graph->filters[i];
+        if (f->nb_inputs && f->nb_outputs &&
+            isFloatGray(f->inputs[0]->format) != isFloatGray(f->outputs[0]->format))
+            return true;
+    }
+    return false;
+}
+
+// `via`, unless NONE, is a format the output passes through before outFormat.
+static EncoderFilterGraph buildGraph(const std::string& filters,
+                                     const EncoderFilterSource& source, AVPixelFormat outFormat,
+                                     AVPixelFormat via)
 {
     EncoderFilterGraph g;
     g.graph.reset(avfilter_graph_alloc());
@@ -188,6 +243,18 @@ EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
     ret = avfilter_link(g.src, 0, inputs.head->filter_ctx, inputs.head->pad_idx);
     AVFilterContext* last = outputs.head->filter_ctx;
     unsigned lastPad = outputs.head->pad_idx;
+    AVFilterContext* format = nullptr;
+    if (ret >= 0 && via != AV_PIX_FMT_NONE)
+    {
+        const std::string args = std::string("pix_fmts=") + av_get_pix_fmt_name(via);
+        AVFilterContext* between = nullptr;
+        ret = avfilter_graph_create_filter(&between, avfilter_get_by_name("format"), "nelux_via",
+                                           args.c_str(), nullptr, graph);
+        if (ret >= 0)
+            ret = avfilter_link(last, lastPad, between, 0);
+        last = between;
+        lastPad = 0;
+    }
     if (ret >= 0 && outFormat != AV_PIX_FMT_NONE)
     {
         std::string args = std::string("pix_fmts=") + av_get_pix_fmt_name(outFormat);
@@ -200,7 +267,6 @@ EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
                 if (const char* name = av_color_range_name(source.range))
                     args += std::string(":color_ranges=") + name;
         }
-        AVFilterContext* format = nullptr;
         ret = avfilter_graph_create_filter(&format, avfilter_get_by_name("format"),
                                            "nelux_format", args.c_str(), nullptr, graph);
         if (ret >= 0)
@@ -221,6 +287,20 @@ EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
             " frames: " + errorToString(ret) +
             " (libavfilter's own message is on stderr unless FFmpeg logging is off)");
 
+    if (via == AV_PIX_FMT_NONE && source.range == AVCOL_RANGE_JPEG)
+        if (const AVPixelFormat twin = unshiftedTwin(outFormat);
+            twin != AV_PIX_FMT_NONE && convertsFromGray(format))
+            return buildGraph(filters, source, outFormat, twin);
+    // libswscale takes float gray as 16..235, and would stretch or squeeze
+    // the 0..1 it holds here.
+    if (isFloatGray(source.format) && convertsFloatGray(graph))
+    {
+        EncoderFilterSource gray16 = source;
+        gray16.format = AV_PIX_FMT_GRAY16LE;
+        return buildGraph(filters, gray16, AV_PIX_FMT_GRAY16LE, AV_PIX_FMT_NONE);
+    }
+
+    g.srcFormat = source.format;
     g.width = av_buffersink_get_w(g.sink);
     g.height = av_buffersink_get_h(g.sink);
     g.format = static_cast<AVPixelFormat>(av_buffersink_get_format(g.sink));
@@ -228,6 +308,13 @@ EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
     g.frameRate = av_buffersink_get_frame_rate(g.sink);
     g.sampleAspectRatio = av_buffersink_get_sample_aspect_ratio(g.sink);
     return g;
+}
+
+EncoderFilterGraph buildEncoderFilterGraph(const std::string& filters,
+                                           const EncoderFilterSource& source,
+                                           AVPixelFormat outFormat)
+{
+    return buildGraph(filters, source, outFormat, AV_PIX_FMT_NONE);
 }
 
 } // namespace nelux

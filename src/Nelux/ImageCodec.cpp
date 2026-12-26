@@ -235,7 +235,11 @@ bool prefersGpuHuffman(int width, int height, nvjpegChromaSubsampling_t subsampl
 // truncated file decodes "successfully". Segments are skipped by their length,
 // so the EOI of an EXIF thumbnail inside APP1 does not count, and stray bytes
 // between segments are passed over as libjpeg does.
-bool completeJpeg(const std::string& bytes)
+// cpuOnly is set when the headers give a colour coding nvJPEG gets wrong without
+// an error: it takes every image for full-range YCbCr, but RGB samples (Adobe
+// transform 0, or component ids 'R', 'G', 'B') and FFmpeg's limited-range files
+// (a "CS=ITU601" comment) are not. The rules are those of FFmpeg's decoder.
+bool completeJpeg(const std::string& bytes, bool& cpuOnly)
 {
     const auto* data = reinterpret_cast<const unsigned char*>(bytes.data());
     const size_t size = bytes.size();
@@ -254,6 +258,14 @@ bool completeJpeg(const std::string& bytes)
         if (size - pos < 2) return false;
         const size_t length = (static_cast<size_t>(data[pos]) << 8) | data[pos + 1];
         if (length < 2 || length > size - pos) return false;
+        const unsigned char* payload = data + pos + 2;
+        const size_t payloadSize = length - 2;
+        if (marker == 0xee && payloadSize >= 12 && !std::memcmp(payload, "Adobe", 5))
+            cpuOnly |= payload[11] == 0;
+        else if (marker == 0xfe && payloadSize >= 9 && !std::memcmp(payload, "CS=ITU601", 9))
+            cpuOnly = true;
+        else if (marker >= 0xc0 && marker <= 0xc2 && payloadSize >= 15 && payload[5] == 3)
+            cpuOnly |= payload[6] == 'R' && payload[9] == 'G' && payload[12] == 'B';
         pos += length;
         if (marker != 0xda) continue;
         // Entropy-coded data runs to the first 0xFF that is neither stuffed
@@ -286,7 +298,7 @@ ImageCodecCache::ImageCodecCache() : impl_(std::make_unique<Impl>()) {}
 ImageCodecCache::~ImageCodecCache() = default;
 void ImageCodecCache::clear() { impl_->contexts.clear(); }
 
-std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encoded,
+std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std::string>& encoded,
     const std::vector<std::optional<std::array<int, 4>>>& regions, int device, ImageCodecCache& cache)
 {
     if (encoded.empty()) return {};
@@ -299,12 +311,13 @@ std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encod
     const auto options = nelux::TensorOptions().dtype(nelux::kUInt8).device(nelux::Device(nelux::kCUDA, device));
     struct Image { int width, height; bool gpuHuffman; };
     std::vector<Image> images;
-    std::vector<nelux::Tensor> result;
+    std::vector<std::optional<nelux::Tensor>> result;
     // Indices of the images each decoder takes.
     std::vector<size_t> decoupled, batched;
     for (size_t i = 0; i < encoded.size(); ++i) {
         const auto& bytes = encoded[i];
-        if (!completeJpeg(bytes))
+        bool cpuOnly = false;
+        if (!completeJpeg(bytes, cpuOnly))
             throw std::runtime_error("CUDA JPEG decoding requires a complete JPEG bitstream");
         int components, widths[NVJPEG_MAX_COMPONENT], heights[NVJPEG_MAX_COMPONENT];
         nvjpegChromaSubsampling_t subsampling;
@@ -322,6 +335,12 @@ std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encod
                     std::to_string(widths[0]) + "x" + std::to_string(heights[0]) + " JPEG");
             outWidth = width;
             outHeight = height;
+        }
+        // An unknown subsampling (4:4:1, for one) decodes "successfully" to green.
+        if (cpuOnly || subsampling == NVJPEG_CSS_UNKNOWN) {
+            images.push_back({});
+            result.push_back(std::nullopt);
+            continue;
         }
         result.push_back(nelux::empty({outHeight, outWidth, 3}, options));
         images.push_back({widths[0], heights[0], prefersGpuHuffman(widths[0], heights[0], subsampling, bytes.size())});
@@ -360,8 +379,8 @@ std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encod
                 checkCuda(cudaStreamSynchronize(stream));
                 checkJpeg(a.nvjpegDecodeJpegTransferToDevice(c.handle, decoder, state, d.streams[slot], stream));
                 nvjpegImage_t destination{};
-                destination.channel[0] = result[i].data_ptr<unsigned char>();
-                destination.pitch[0] = static_cast<size_t>(result[i].size(1)) * 3;
+                destination.channel[0] = result[i]->data_ptr<unsigned char>();
+                destination.pitch[0] = static_cast<size_t>(result[i]->size(1)) * 3;
                 checkJpeg(a.nvjpegDecodeJpegDevice(c.handle, decoder, state, &destination, stream));
                 slot ^= 1;
             }
@@ -377,7 +396,7 @@ std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encod
                 const size_t i = batched[k];
                 if (regions[i]) whole[k] = nelux::empty({images[i].height, images[i].width, 3}, options);
                 nvjpegImage_t destination{};
-                destination.channel[0] = (regions[i] ? whole[k] : result[i]).data_ptr<unsigned char>();
+                destination.channel[0] = (regions[i] ? whole[k] : *result[i]).data_ptr<unsigned char>();
                 destination.pitch[0] = static_cast<size_t>(images[i].width) * 3;
                 destinations.push_back(destination);
                 pointers.push_back(reinterpret_cast<const unsigned char*>(encoded[i].data()));
@@ -395,7 +414,7 @@ std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>& encod
                 if (!regions[i]) continue;
                 const auto [left, top, width, height] = *regions[i];
                 const size_t pitch = static_cast<size_t>(images[i].width) * 3;
-                checkCuda(cudaMemcpy2DAsync(result[i].data_ptr<unsigned char>(), static_cast<size_t>(width) * 3,
+                checkCuda(cudaMemcpy2DAsync(result[i]->data_ptr<unsigned char>(), static_cast<size_t>(width) * 3,
                     destinations[k].channel[0] + static_cast<size_t>(top) * pitch + static_cast<size_t>(left) * 3,
                     pitch, static_cast<size_t>(width) * 3, height, cudaMemcpyDeviceToDevice, stream));
             }
@@ -458,7 +477,7 @@ struct ImageCodecCache::Impl {};
 ImageCodecCache::ImageCodecCache() : impl_(std::make_unique<Impl>()) {}
 ImageCodecCache::~ImageCodecCache() = default;
 void ImageCodecCache::clear() {}
-std::vector<nelux::Tensor> decodeJpegsCUDA(const std::vector<std::string>&,
+std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std::string>&,
     const std::vector<std::optional<std::array<int, 4>>>&, int, ImageCodecCache&) {
     throw std::runtime_error("CUDA JPEG decoding requires a CUDA-enabled Nelux build");
 }

@@ -2,7 +2,7 @@
 
 > **Purpose**: Enable AI assistants to understand and correctly use Nelux instantly.
 > **Library**: Nelux — High-performance Python video decoding/encoding with GPU acceleration
-> **Version**: 0.27.1
+> **Version**: 0.28.0
 > **License**: AGPL-3.0
 > **Source**: https://github.com/NevermindNilas/NeLux
 
@@ -129,11 +129,12 @@ VideoReader(
 - `backend="pytorch"` → `torch.Tensor`; `backend="numpy"` → `numpy.ndarray` (always CPU, memory-owned copy).
 - `decode_accelerator="nvdec"` → frames stay on GPU as CUDA tensors. Auto-falls back to CPU on NVDEC failure.
 - `force_8bit=True` → output always `uint8` regardless of source bit depth.
-- `color_format="rgb"` (default) → 3-channel HWC `[H, W, 3]`; `"gray"` (aliases `"grayscale"`, `"l"`) → single-channel HWC `[H, W, 1]` luma (libswscale BT.601/709-correct, not a channel average); `"rgba"` → 4-channel HWC `[H, W, 4]` carrying the source alpha plane (ProRes 4444 / 4444 XQ, VP9 or PNG with alpha; alpha is straight, not premultiplied, and a source without alpha yields a fully opaque plane, matching `ffmpeg -pix_fmt rgba`). Both `"gray"` and `"rgba"` are CPU-decode only (batches support them, with fused resize). Read the resulting channel count off `reader.channels`.
+- `color_format="rgb"` (default) → 3-channel HWC `[H, W, 3]`; `"gray"` (aliases `"grayscale"`, `"l"`) → single-channel HWC `[H, W, 1]` luma (a YUV source's own Y expanded to full range; RGB sources weighted with BT.601); `"rgba"` → 4-channel HWC `[H, W, 4]` carrying the source alpha plane (ProRes 4444 / 4444 XQ, PNG, WebP, HEVC with an alpha layer, or VP8/VP9 WebM/MKV marked `alpha_mode=1`, not AVIF; colour is straight, premultiplied OpenEXR is divided by its alpha, and a source without alpha yields a fully opaque plane, matching `ffmpeg -pix_fmt rgba`). Both `"gray"` and `"rgba"` are CPU-decode only (batches support them, with fused resize). Read the resulting channel count off `reader.channels`.
+- Colour: matrix and range from the frame's tags; untagged YUV = BT.601 limited, untagged gray/`yuvj*` = full range. YCgCo is decoded; `bt2020c`, `ictcp`, `chroma-derived-c`, `smpte2085`, `ipt-c2`, `ycgco-re/ro` warn (`RuntimeWarning`) and come out off. Transfer/primaries are never converted. Every frame has the opened stream's size and dtype.
 - `prefetch=True` → decode on a background thread. Off by default: the producer/consumer queue handoff costs ~2.5x more than the parallelism saves at typical decode speeds.
 - `convert_workers=N` → size of the YUV→RGB libswscale convert pool. `None` (default) uses `min(hw_concurrency, 16)` for max throughput; `0` disables the pool (single-threaded convert, matching torchcodec's CPU footprint at the cost of fanout fps); a positive int pins the count.
 - `motion_vectors=True` → enable per-frame motion-vector export. Off by default so the decoder skips FFmpeg's motion-vector side-data construction (a real decode-time cost that grows with resolution: measured +6.6% throughput at 720p, +17.1% at 1080p, +18.5% at 4K); `read_frame_with_motion_vectors()` raises while it is off. Never changes decoded pixels.
-- `resize=(w, h)` scales frames during decode (CPU: libswscale; NVDEC: cuvid `resize=WxH`). Reported dims and frame shapes reflect the target. `resize_filter` picks the CPU-path scaling kernel (ffmpeg `-sws_flags` names: `bilinear` default, `bicubic`, `lanczos`, `area`, `spline`, …); it governs spatial rescaling only, never color conversion, and is CPU-decode only (NVDEC rejects a non-default value — cuvid uses its own hardware scaler).
+- `resize=(w, h)` scales frames during decode (CPU: libswscale; NVDEC: cuvid `resize=WxH`, except MPEG-1/2/4 and VC-1, which are scaled by libswscale and uploaded). Reported dims and frame shapes reflect the target. `resize_filter` picks the CPU-path scaling kernel (ffmpeg `-sws_flags` names: `bilinear` default, `bicubic`, `lanczos`, `area`, `spline`, …); it governs spatial rescaling only, never color conversion, and is CPU-decode only (NVDEC rejects a non-default value — cuvid uses its own hardware scaler).
 
 ### Properties (read-only)
 
@@ -150,7 +151,7 @@ VideoReader(
 | `shape` | tuple | `(frame_count, H, W, channels)` |
 | `channels` | int | 3 for `"rgb"`, 4 for `"rgba"`, 1 for `"gray"` |
 | `pixel_format` | str | Source pixel format (e.g., `"yuv420p"`) |
-| `bit_depth` | int | Bit depth (8, 10, 12, 16) |
+| `bit_depth` | int | Bits per component, the largest one (1-16, 32 for float); up to 8 gives `uint8`, more `uint16` |
 | `aspect_ratio` | float | Storage aspect ratio, `width / height` (DAR is `properties["display_aspect_ratio"]`) |
 | `codec` | str | Video codec name |
 | `has_audio` | bool | Audio track present |
@@ -357,7 +358,7 @@ with VideoReader("v.mp4") as r:
 ### Encoder Creation
 
 ```python
-enc = reader.create_encoder("out.mp4")   # matches resolution and fps to source
+enc = reader.create_encoder("out.mp4")   # matches resolution and fps to source; takes VideoEncoder keywords
 ```
 
 ---
@@ -408,11 +409,14 @@ VideoEncoder(
 - `encode_workers`: `None` codes on several contexts only for still-image codecs (same bytes); `1` = one context; `N >= 2` also splits libx264/libx265/libvpx-vp9 into runs of 128 frames (64 above 1440p) coded side by side (at most 4/4/8, and no split under 12/12/6 logical CPUs). Each run starts with a key frame, up to 3 GiB of RAM is used, and at a bit rate quality dips after each start, so prefer it with `cq`. `threads`, `maxrate`/`bufsize`, `flags`, `x264-params`/`x265-params`, `tune=zerolatency` and similar options keep one context. Clips of one run or less are unchanged (x264: unless a scene cut falls on frame 128 exactly). mjpeg at a bit rate codes on N threads (at most 16) with nelux's own rate control: other bytes, about 50% more CPU per frame. Other codecs ignore it.
 - GOP length and B-frames are left at each codec's own defaults, as the ffmpeg
   CLI does (since 0.20.0); pin them with `options={"g": "60", "bf": "2"}`.
-- `codec="dnxhd"` without `bit_rate`/`profile` encodes DNxHR (HQ/HQX/444 by pixel format).
+- `codec="dnxhd"` without `bit_rate`/`profile` encodes DNxHR (HQ/HQX/444 by pixel format); `vc2` without `bit_rate` keeps its own default rate.
+- Colour: YUV output is BT.709 above 576 lines, else BT.601, limited range (`yuvj*` full), primaries/transfer tagged BT.709. HD is BT.601 too where the file cannot say BT.709 (mjpeg, VP8, WebP, speedhq, YUV TIFF/JP2 images; mpeg4/ffv1/rawvideo etc. in AVI, NUT, TS, Y4M, WMV, FLV); `dnxhd` is always BT.709. RGB and palette output is tagged RGB full range, gray full range; neither gets primaries/transfer. NVENC RGB surfaces are coded and tagged BT.601 limited. `options` keys `colorspace`, `color_range`, `color_primaries`, `color_trc` override. A `colorspace` the converter lacks (only bt709, bt470bg, smpte170m, smpte240m, fcc, bt2020nc) raises `ValueError`; a matrix or range the file cannot carry gives a `RuntimeWarning`, with `strict=True` too. RGB output stays tagged RGB full range: a YUV `colorspace` or `color_range="tv"` is dropped, silently where the file has no field for it (PNG, GIF, BMP, TIFF).
+- `codec="rawvideo"` raises `RuntimeError` for a pixel format the container has no code for.
+- `.tif` and `.jp2` images default to `rgb24`. `exr` output stores colour multiplied by alpha.
 - `preset` as an int maps through a per-codec table, always **low = faster** (libx264/libx265 `1=ultrafast..9=veryslow`, libsvtav1 `1..9` → SVT `12..4` i.e. fastest to slowest, libaom-av1 → `cpu-used 0..8`, NVENC `1..7` → `p1..p7`); as a str it goes straight to `av_dict_set("preset", value)`, for parity with `ffmpeg -preset <name>`.
 - `options` forwards codec-specific AVOption key/value pairs to `avcodec_open2` after the built-in options, so entries here override them: `options={"tune": "film", "x264-params": "ref=3"}`.
 
-Supported `pixel_format` values include `"yuv420p"`, `"nv12"`, `"yuv444p"`, `"p010"`, `"gray"`, `"gray16le"`. Grayscale formats are software-only; NVENC falls back to NV12 with a warning.
+Supported `pixel_format` values include `"yuv420p"`, `"nv12"`, `"yuv444p"`, `"p010"`, `"gray"`, `"gray16le"`. NVENC replaces what it cannot take with the closest format this GPU opens: 10-bit 4:2:0/4:2:2/gray/RGB -> `p010le`, 4:4:4 YUV -> `yuv444p10msble`/`yuv444p`, the rest `nv12`; `h264_nvenc` stays 8-bit. `pixel_format` says which.
 
 dtype decides precision: `uint8` takes the 8-bit path; against a >8-bit output format (`yuv422p10le`, `yuv420p10le`, `p010`, …) a `uint16` tensor is carried through at full 16-bit precision and a float tensor in `[0, 1]` scales to the full 16-bit range. A 4-channel frame's alpha reaches the file only if the output `pixel_format` has an alpha plane (`yuva444p10le` with ProRes 4444 / 4444 XQ); otherwise it is dropped, as `ffmpeg -pix_fmt rgba` does.
 
@@ -429,7 +433,7 @@ writes to the tensor on that stream are safe.
 
 - `resize=True` lets `encode_frame` take frames of any spatial size and scales them to `width` × `height` inside the swscale pass the encoder already runs (one fused scale+convert; byte-identical to `ffmpeg -vf scale=WxH:flags=bilinear`). The input size locks to the first frame's shape (a different later size raises), and input must be an explicit HWC layout (`[H,W,3]`/`[H,W,4]`/`[H,W,1]`/`[H,W]` — no flat 1-D buffers). `resize_filter` uses the same scaler names as `VideoReader`'s `resize_filter` and only matters when the sizes differ. A CUDA tensor at a different size takes the CPU staging path (the fused NVENC GPU kernel converts but does not scale); same-size CUDA input keeps the zero-copy GPU path.
 
-Grayscale output (`"gray"`/`"gray16le"`/`"gray16be"`) is a **verbatim, full-range data path**: feed a single-channel `[H,W]`/`[H,W,1]` tensor (`uint8`/`uint16`/`int32`/float; float `[0,1]` scales to the full depth) and values are stored exactly — no range squeeze, up to true 16-bit. A lossless (`ffv1`) round-trip is exact. Ideal for depth maps and masks.
+Grayscale output (`"gray"`/`"gray16le"`/`"gray16be"`/`"grayf32le"`, the last as 0.0-1.0) is a **verbatim, full-range data path**: feed a single-channel `[H,W]`/`[H,W,1]` tensor (`uint8`/`uint16`/`int32`/float; float `[0,1]` scales to the full depth) and values are stored exactly — no range squeeze, up to true 16-bit. A lossless (`ffv1`) round-trip is exact. Ideal for depth maps and masks.
 
 ### Methods & Properties
 
@@ -523,7 +527,8 @@ data = nelux.transcode("in.mp4", None, format="mkv", codec="ffv1")
 Re-encodes video straight from decoded frames (no YUV->RGB->YUV round trip;
 one libswscale pass only when the encoder needs another pixel format). Encoder
 keywords default to the source's size, exact frame rate, pixel format, colour
-tags, chroma location and SAR; display rotation is applied like the CLI's
+tags, chroma location and SAR (a `pixel_format` the codec does not take becomes
+the closest it does); display rotation is applied like the CLI's
 autorotate; audio/subtitles are copied (timed like `-c:a copy`). Output packets
 match `ffmpeg -i in -c:v <codec>` (identical for libx264 at fixed `threads`,
 utvideo, ffv1, prores_ks, rawvideo). It does not scale: `width`/`height`
@@ -561,6 +566,8 @@ for frame in reader:
 
 **NVDEC Codecs**: H.264, HEVC (4:4:4 on Ampere+), VP8, VP9, AV1, MPEG-1/2/4, VC1
 **NVDEC Formats**: NV12, P010/P016, NV16, P216, YUV444P (8/10/12/16-bit) — all converted to RGB on GPU via custom CUDA kernels.
+**NVDEC colours**: same matrix/range rules as the CPU path; untagged = BT.601 limited at every size (untagged gray = full range).
+**Software-decoded, then uploaded**: rawvideo, odd-sized VP8, MPEG-1/2 whose width is not a multiple of 16. Monochrome H.264/HEVC raises, and so does a stream that changes size, bit depth or chroma format part way through.
 
 ### NVENC (GPU Encode)
 
@@ -594,8 +601,9 @@ with VideoEncoder("out.mp4", codec="hevc_nvenc", width=reader.width,
         enc.encode_frame(model(frame))       # RGB -> YUV on the GPU
 ```
 
-`reader.create_encoder(path)` matches size and fps but uses the default
-(software) codec — construct `VideoEncoder` directly to get NVENC.
+`reader.create_encoder(path)` matches size and fps and uses the default
+(software) codec; `reader.create_encoder(path, codec="hevc_nvenc")` gets NVENC,
+and any other `VideoEncoder` keyword works too.
 
 ---
 
@@ -607,7 +615,8 @@ images = nelux.decode_images(["a.jpg", "b.jpg"], device="cuda")  # list (mixed s
 # decode_image(s) kwargs: device, dimension_order, color_format ("rgb"/"gray"/"rgba"), force_8bit,
 #   region=(left, top, width, height) (decode_images: one tuple for all, or a list with one per source/None)
 #   -> CUDA decodes only the region; CPU decodes whole and copies the region out
-# CUDA decode: complete RGB/gray JPEGs -> RGB uint8, no EXIF orientation
+# CUDA decode: complete RGB/gray JPEGs -> RGB uint8, no EXIF orientation; JPEGs nvJPEG gets wrong
+#   (RGB or limited-range samples, 4:4:1) are decoded on the CPU and uploaded
 png = nelux.encode_image(image, format="png")              # 1-D uint8 tensor; 8/16-bit gray/RGB/RGBA
 jpg = nelux.encode_image(image, format="jpeg", quality=90, subsampling="420")
                                                            # libjpeg-turbo on CPU (parallel strips),
@@ -640,7 +649,7 @@ set_log_level(LogLevel.debug)        # trace, debug, info, warn, error, critical
 
 ```python
 import nelux
-nelux.__version__                    # "0.27.1"
+nelux.__version__                    # "0.28.0"
 nelux.__cuda_support__               # True if compiled with CUDA
 nelux.__torch_abi__                  # oldest torch this wheel runs under (stable ABI): "2.14"
 nelux.__ffmpeg_version__             # FFmpeg loaded at runtime, e.g. "9.0.2-tas"
@@ -864,6 +873,7 @@ def process_video(input_path, output_path, model):
 
 ## Version History Highlights
 
+- **0.28.0** (2026-12-26): colours checked against FFmpeg for every pixel format, tag and container. Fixed: writes past the frame in `decode_batch`/`frame_at` at some widths, crushed blacks in gray, AV1 and VP9 sources, RGB output tagged as limited YUV, BT.709 matrix in files that cannot say so (now BT.601), NVDEC matrices/ranges/odd sizes. New: YCgCo, VP8/VP9/HEVC alpha with `rgba`, all bit depths, HDR10 metadata in `transcode`. NVDEC raises when a stream changes size, bit depth or chroma format.
 - **0.27.1** (2026-12-24): `resize` in the reader and `get_batch` keeps the colours of RGB sources (they were up to 22 levels of 255 off).
 - **0.27.0** (2026-12-22): the bundled FFmpeg encodes with less CPU time per frame and the same output (libx265 about 20%, libx264 up to 7%, prores_ks 4.6x, dnxhr/prores_aw/magicyuv/utvideo about 2x); `encode_workers` (opt-in) codes on several contexts at once; libx265 clips of one or two frames no longer lose their video
 - **0.26.0** (2026-12-21): audio with a channel count but no named layout (WMA in WMV, PCM in WAV/AVI) is kept on passthrough into MP4/MOV instead of dropped or written unreadable; `add_passthrough` returns one dict per stream (`index`, `type`, `codec`, `mode` = copy/transcode/skipped)

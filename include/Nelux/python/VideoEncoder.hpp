@@ -86,7 +86,13 @@ class VideoEncoder
                  std::optional<std::string> filters = std::nullopt,
                  // Contexts coding at once: None = decided per codec, 1 = one
                  // (Encoder::initSegments, initMjpegRate, initFrameParallel).
-                 std::optional<int> encodeWorkers = std::nullopt);
+                 std::optional<int> encodeWorkers = std::nullopt,
+                 // nelux.transcode's: the options that describe the source,
+                 // whose frames come as decoded rather than as RGB (those in
+                 // extraOptions win), and its packed HDR metadata.
+                 std::optional<std::map<std::string, std::string>> sourceOptions =
+                     std::nullopt,
+                 std::string sourceSideData = {});
 
     ~VideoEncoder();
 
@@ -139,13 +145,18 @@ class VideoEncoder
     // them takes the lock.
 
     // True for single-plane grayscale output formats that get the verbatim
-    // full-range data path (GRAY8 / GRAY16LE / GRAY16BE) instead of the RGB24
+    // full-range data path (GRAY8 / GRAY16 / GRAYF32) instead of the RGB24
     // async convert pipeline. Depth maps and other single-channel data need
     // exact, full-range, up-to-16-bit values — not video-luma range/precision.
     static bool isGrayVerbatimPixfmt(AVPixelFormat f)
     {
         return f == AV_PIX_FMT_GRAY8 || f == AV_PIX_FMT_GRAY16LE ||
-               f == AV_PIX_FMT_GRAY16BE;
+               f == AV_PIX_FMT_GRAY16BE || isGrayFloat(f);
+    }
+    // Stored as value/max, 0.0-1.0 (swscale writes limited luma into it).
+    static bool isGrayFloat(AVPixelFormat f)
+    {
+        return f == AV_PIX_FMT_GRAYF32LE || f == AV_PIX_FMT_GRAYF32BE;
     }
 
     nelux::Encoder::EncodingProperties props;
@@ -411,6 +422,9 @@ class VideoEncoder
     // resize mode).
     void encodeGrayVerbatim(nelux::Tensor frame, int inW, int inH, bool grayInput);
     std::unique_ptr<nelux::conversion::cpu::RGBToAutoConverter> grayRgbConverter_;
+    // The rest of it for GRAYF32: a [H,W] or [H,W,3|4] CPU tensor of the
+    // output size into the frame's float plane.
+    void fillGrayFloat(AVFrame* out, nelux::Tensor frame, bool grayInput);
 #ifdef NELUX_ENABLE_CUDA
     // GPU: wait for the slot's convert, copy it into a CUDA AVFrame, send.
     void submitGpuToEncoder(int gpuSlot);

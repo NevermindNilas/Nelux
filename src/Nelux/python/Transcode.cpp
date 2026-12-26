@@ -18,17 +18,21 @@
 // filters the CLI's autorotate inserts.
 #include "python/Transcode.hpp"
 #include "python/VideoEncoder.hpp"
+#include "H264Sps.hpp"
+#include "SourceSideData.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -39,6 +43,8 @@ extern "C"
 #include <libavfilter/buffersrc.h>
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/intfloat.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -147,12 +153,24 @@ namespace
         return rate;
     }
 
+    // Gray, with or without alpha: luma alone, whose range is the source's.
+    bool isGray(AVPixelFormat fmt)
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+        return desc && desc->nb_components < 3 &&
+               !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
+                                AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL));
+    }
+
     // The source demuxed for its best video stream, the one VideoReader and
     // the ffmpeg CLI pick.
     struct Source
     {
         AVFormatContextPtr fmt;
         AVStream* stream = nullptr;
+        // The range of every frame, where the decoder's is made up; else
+        // unspecified.
+        AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
     };
 
     Source openSource(const std::string& path)
@@ -164,6 +182,10 @@ namespace
                                      "': " + errorToString(ret));
         Source src;
         src.fmt.reset(raw);
+        // The container's, before the probe puts the decoder's in their place.
+        std::vector<AVColorRange> ranges;
+        for (unsigned i = 0; i < raw->nb_streams; ++i)
+            ranges.push_back(raw->streams[i]->codecpar->color_range);
         if ((ret = avformat_find_stream_info(raw, nullptr)) < 0)
             throw std::runtime_error("transcode: could not read stream info of '" +
                                      path + "': " + errorToString(ret));
@@ -171,6 +193,16 @@ namespace
         if (index < 0)
             throw std::invalid_argument("transcode: '" + path + "' has no video stream");
         src.stream = raw->streams[index];
+        // magicyuv's decoder calls everything limited; its gray is full range
+        // unless the container says otherwise.
+        AVCodecParameters* par = src.stream->codecpar;
+        if (par->codec_id == AV_CODEC_ID_MAGICYUV &&
+            isGray(static_cast<AVPixelFormat>(par->format)))
+        {
+            const bool said = static_cast<size_t>(index) < ranges.size() &&
+                              ranges[index] != AVCOL_RANGE_UNSPECIFIED;
+            par->color_range = src.range = said ? ranges[index] : AVCOL_RANGE_JPEG;
+        }
         return src;
     }
 
@@ -248,7 +280,7 @@ namespace
 
     RotationGraph rotationGraph(const std::string& filters, int format, int width, int height,
                                 AVRational sar, AVRational timeBase, AVColorSpace colorspace,
-                                AVColorRange range)
+                                AVColorRange range, AVAlphaMode alphaMode)
     {
         auto fail = [&](const char* what, int ret)
         {
@@ -275,6 +307,7 @@ namespace
         par->time_base = timeBase;
         par->color_space = colorspace;
         par->color_range = range;
+        par->alpha_mode = alphaMode;
         int ret = av_buffersrc_parameters_set(g.in, par);
         av_free(par);
         if (ret < 0 || (ret = avfilter_init_str(g.in, nullptr)) < 0 ||
@@ -414,7 +447,7 @@ namespace
             nvencTakesLayout(nvdecLayout(codec->id, srcFmt, st->codecpar->width,
                                          st->codecpar->height),
                              encoderFmt) &&
-            hasCudaHwaccel(codec))
+            !isMonochromeH264(st->codecpar) && hasCudaHwaccel(codec))
         {
             if (!(ctx->hw_device_ctx = av_buffer_ref(cudaDevice)))
                 throw std::bad_alloc();
@@ -430,6 +463,8 @@ namespace
                 ctx->thread_type = FF_THREAD_SLICE;
         }
         ctx->pkt_timebase = st->time_base;
+        // Crop the left edge exactly, not to the next aligned column.
+        ctx->flags |= AV_CODEC_FLAG_UNALIGNED;
         if ((ret = avcodec_open2(ctx.get(), codec, nullptr)) < 0)
             throw std::runtime_error(std::string("transcode: could not open the ") +
                                      codec->name + " decoder: " + errorToString(ret));
@@ -495,6 +530,40 @@ namespace
                                 AV_PIX_FMT_FLAG_XYZ | AV_PIX_FMT_FLAG_FLOAT));
     }
 
+    bool hasAlpha(AVPixelFormat fmt)
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+        return desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA);
+    }
+
+    // The matrix swscale reads YUV tagged `space` with: `space` itself, or
+    // unspecified for an id H.273 reserves. Empty for the ones it has no
+    // coefficients for (YCgCo, ICtCp, constant-luminance and
+    // chroma-derived BT.2020, ...).
+    std::optional<AVColorSpace> swscaleMatrix(AVColorSpace space)
+    {
+        if (space == AVCOL_SPC_RESERVED || space < 0 || space >= AVCOL_SPC_NB)
+            return AVCOL_SPC_UNSPECIFIED;
+        return sws_test_colorspace(space, 0) ? std::optional(space) : std::nullopt;
+    }
+
+    AVColorSpace& matrixOf(AVFrame& frame) { return frame.colorspace; }
+    AVColorSpace& matrixOf(AVCodecParameters& par) { return par.color_space; }
+
+    // Some ProRes files store 0, a reserved value, for "not specified". Neither
+    // the encoders nor swscale take it, or a number H.273 does not define.
+    template <typename Tagged> // AVCodecParameters, AVFrame
+    void dropReservedTags(Tagged& t)
+    {
+        const auto defined = [](const char* name) { return name && std::strcmp(name, "reserved"); };
+        if (!defined(av_color_primaries_name(t.color_primaries)))
+            t.color_primaries = AVCOL_PRI_UNSPECIFIED;
+        if (!defined(av_color_transfer_name(t.color_trc)))
+            t.color_trc = AVCOL_TRC_UNSPECIFIED;
+        if (!defined(av_color_space_name(matrixOf(t))))
+            matrixOf(t) = AVCOL_SPC_UNSPECIFIED;
+    }
+
     std::pair<AVColorSpace, AVColorRange> fixedColourTags(AVPixelFormat fmt)
     {
         const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
@@ -543,6 +612,7 @@ namespace
         out->color_primaries = props.colorPrimaries;
         out->color_trc = props.colorTrc;
         out->color_range = props.colorRange;
+        out->alpha_mode = src->alpha_mode;
         return out;
     }
 
@@ -592,19 +662,19 @@ namespace
                                ? src_.stream->sample_aspect_ratio
                                : src_.stream->codecpar->sample_aspect_ratio;
             rotation_ = autorotation(src_.stream).filters;
-            if (!rotation_.empty())
-            {
-                // The encoder's format, and its range when it is limited to
-                // some (mjpeg), as the CLI's format filter holds them.
-                const AVCodec* codec = avcodec_find_encoder_by_name(props_.codec.c_str());
-                const bool rangeLimited =
-                    codec && !encoderTakesRange(codec, AVCOL_RANGE_UNSPECIFIED);
-                rotationGraphFilters_ =
-                    rotation_ + "," +
-                    encoderFormatFilter({props_.pixelFormat},
-                                        rangeLimited ? props_.colorRange
-                                                     : AVCOL_RANGE_UNSPECIFIED);
-            }
+            // The encoder's format, its range when it is limited to some
+            // (mjpeg) and its alpha modes, as the CLI's format filter holds
+            // them.
+            const AVCodec* codec = avcodec_find_encoder_by_name(props_.codec.c_str());
+            const bool rangeLimited =
+                codec && !encoderTakesRange(codec, AVCOL_RANGE_UNSPECIFIED);
+            if (codec)
+                alphaModes_ = encoderAlphaModes(codec);
+            graphFilters_ = (rotation_.empty() ? "" : rotation_ + ",") +
+                            encoderFormatFilter({props_.pixelFormat},
+                                                rangeLimited ? props_.colorRange
+                                                             : AVCOL_RANGE_UNSPECIFIED,
+                                                alphaModes_);
             // Where the copied audio/subtitles begin (at or after start); the
             // origin when the source's start is unknown (below). There a
             // priming packet before 0 does not pull the origin back.
@@ -812,6 +882,8 @@ namespace
                 {
                     if (sarOverride_.num)
                         frame->sample_aspect_ratio = sarOverride_;
+                    if (src_.range != AVCOL_RANGE_UNSPECIFIED)
+                        frame->color_range = src_.range;
                     const bool more = take(frame.get());
                     av_frame_unref(frame.get());
                     if (!more)
@@ -1042,7 +1114,129 @@ namespace
         // `converted` says whether swscale converted it.
         AVFramePtr prepareConverted(AVFrame* decoded, bool& converted)
         {
-            return prepare(rotation_.empty() ? decoded : upright(decoded), converted);
+            dropReservedTags(*decoded);
+            // Where the stream names no matrix the container's holds, which is
+            // also the one the output is tagged with.
+            const AVColorSpace container = src_.stream->codecpar->color_space;
+            if (decoded->colorspace == AVCOL_SPC_UNSPECIFIED && container != AVCOL_SPC_RGB &&
+                regularYuv(softwareFormat(decoded)))
+                decoded->colorspace = swscaleMatrix(container).value_or(AVCOL_SPC_UNSPECIFIED);
+            const AVColorSpace colorspace = settleMatrix(decoded);
+            AVFramePtr gray;
+            if ((gray = grayAsItsRangeSays(decoded)))
+                decoded = gray.get();
+            return prepare(rotation_.empty() && takesAlphaOf(decoded) ? decoded
+                                                                      : filtered(decoded),
+                           colorspace, converted);
+        }
+
+        // The matrix to ask swscale for, the encoder's. swscale turns down a
+        // frame tagged with a matrix it has no coefficients for, also where
+        // the conversion does not touch the matrix (another depth, size or
+        // chroma layout, gray from the luma): the frame then goes in, and is
+        // asked for, untagged. Anything else would need that matrix.
+        AVColorSpace settleMatrix(AVFrame* in) const
+        {
+            const bool gray = isGray(softwareFormat(in)); // no chroma, so any matrix
+            std::optional<AVColorSpace> from = swscaleMatrix(in->colorspace);
+            if (!from && gray)
+                from = AVCOL_SPC_UNSPECIFIED;
+            const std::optional<AVColorSpace> to = swscaleMatrix(props_.colorspace);
+            if (from == in->colorspace && to == props_.colorspace)
+                return props_.colorspace;
+            const bool toYuv = regularYuv(props_.pixelFormat);
+            const bool kept = (gray || regularYuv(softwareFormat(in))) &&
+                              (isGray(props_.pixelFormat) ||
+                               (toYuv && (props_.colorspace == in->colorspace ||
+                                          props_.colorspace == AVCOL_SPC_UNSPECIFIED)));
+            if (!kept && (!from || !to))
+            {
+                const char* name = av_color_space_name(from ? props_.colorspace : in->colorspace);
+                throw std::invalid_argument(
+                    std::string("transcode cannot convert ") + pixFmtName(softwareFormat(in)) +
+                    " to " + pixFmtName(props_.pixelFormat) + " with the " +
+                    (name ? name : "unknown") + " matrix, which libswscale does not have" +
+                    (from ? "" : "; encode it in a YUV format with the source's matrix, or "
+                                 "decode with VideoReader and use encode_frame"));
+            }
+            in->colorspace = kept ? AVCOL_SPC_UNSPECIFIED : *from;
+            return kept ? AVCOL_SPC_UNSPECIFIED : *to;
+        }
+
+        // A gray frame to be converted, to another format or to full range,
+        // in a form swscale reads right. It takes every integer gray as full
+        // range, which would keep the black of a limited one (monochrome
+        // HEVC, AV1 or H.264 video) at 16 and its white at 235: the same luma
+        // as 4:2:0 with neutral chroma is expanded, and one with alpha or in
+        // big-endian is expanded here. A float gray (EXR) it takes as
+        // 16..235, which would crush the blacks of one in 0..1: handed over
+        // in 16 bits. Null for a frame that needs none of this.
+        AVFramePtr grayAsItsRangeSays(const AVFrame* in)
+        {
+            const auto source = static_cast<AVPixelFormat>(in->format);
+            const bool same = source == props_.pixelFormat;
+            if ((same && props_.colorRange != AVCOL_RANGE_JPEG) || !isGray(source))
+                return nullptr;
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(source);
+            if (desc->flags & AV_PIX_FMT_FLAG_FLOAT)
+                return same || props_.pixelFormat == AV_PIX_FMT_GRAYF32
+                           ? nullptr // float to float changes nothing
+                           : grayAs16(in, *desc);
+            if (in->color_range != AVCOL_RANGE_MPEG)
+                return nullptr;
+            AVPixelFormat fmt;
+            switch (in->format)
+            {
+            case AV_PIX_FMT_GRAY8: fmt = AV_PIX_FMT_YUV420P; break;
+            case AV_PIX_FMT_GRAY9: fmt = AV_PIX_FMT_YUV420P9; break;
+            case AV_PIX_FMT_GRAY10: fmt = AV_PIX_FMT_YUV420P10; break;
+            case AV_PIX_FMT_GRAY12: fmt = AV_PIX_FMT_YUV420P12; break;
+            case AV_PIX_FMT_GRAY14: fmt = AV_PIX_FMT_YUV420P14; break;
+            case AV_PIX_FMT_GRAY16: fmt = AV_PIX_FMT_YUV420P16; break;
+            default: return grayAs16(in, *desc);
+            }
+            const int depth = desc->comp[0].depth;
+            const int stride = FFALIGN((in->width + 1) / 2 * (depth > 8 ? 2 : 1), 64);
+            const size_t bytes = size_t(stride) * ((in->height + 1) / 2) + 64;
+            if (!neutral_ || neutral_->size < bytes || neutralDepth_ != depth)
+            {
+                neutral_.reset(av_buffer_alloc(bytes));
+                if (!neutral_)
+                    throw std::bad_alloc();
+                neutralDepth_ = depth;
+                if (depth > 8)
+                    std::fill_n(reinterpret_cast<uint16_t*>(neutral_->data), bytes / 2,
+                                static_cast<uint16_t>(1 << (depth - 1)));
+                else
+                    std::memset(neutral_->data, 128, bytes);
+            }
+            AVFramePtr out(av_frame_clone(in));
+            if (!out)
+                throw std::bad_alloc();
+            out->format = fmt;
+            out->colorspace = AVCOL_SPC_UNSPECIFIED;
+            for (int plane : {1, 2})
+            {
+                out->data[plane] = neutral_->data;
+                out->linesize[plane] = stride;
+                if (!(out->buf[plane] = av_buffer_ref(neutral_.get())))
+                    throw std::bad_alloc();
+            }
+            return out;
+        }
+
+        // Does the encoder store alpha the way this frame has it? EXR takes
+        // premultiplied colour, and PNG straight, where the CLI's graph puts
+        // a (un)premultiply in front of the encoder. An alpha of unspecified
+        // mode is straight, as libavfilter reads it.
+        bool takesAlphaOf(const AVFrame* frame) const
+        {
+            if (alphaModes_.empty() || !hasAlpha(static_cast<AVPixelFormat>(frame->format)))
+                return true;
+            const AVAlphaMode mode = frame->alpha_mode == AVALPHA_MODE_UNSPECIFIED
+                                         ? AVALPHA_MODE_STRAIGHT
+                                         : frame->alpha_mode;
+            return std::find(alphaModes_.begin(), alphaModes_.end(), mode) != alphaModes_.end();
         }
 
         // A time in the source's time base as a fraction of the encoder's
@@ -1108,15 +1302,32 @@ namespace
         // auto-inserted scale filter: describe the output the encoder needs
         // starting from the input's properties, and convert only when
         // swscale says the two differ (sws_is_noop).
-        AVFramePtr prepare(AVFrame* in, bool& converted)
+        AVFramePtr prepare(AVFrame* in, AVColorSpace colorspace, bool& converted)
         {
             converted = false;
             // vf_scale's defaults: no input chroma location, progressive.
             in->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
             in->flags &= ~AV_FRAME_FLAG_INTERLACED;
 
+            int ret;
+            AVFramePtr downloaded;
+            const auto download = [&] {
+                downloaded = allocFrame();
+                if ((ret = av_hwframe_transfer_data(downloaded.get(), in, 0)) < 0 ||
+                    (ret = av_frame_copy_props(downloaded.get(), in)) < 0 ||
+                    (ret = av_frame_apply_cropping(downloaded.get(),
+                                                   AV_FRAME_CROP_UNALIGNED)) < 0)
+                    throw std::runtime_error("transcode: could not download a frame: " +
+                                             errorToString(ret));
+                in = downloaded.get();
+            };
+            // libavcodec leaves the left and top crop of a CUDA frame to its
+            // user, and NVENC cannot apply it.
+            if (in->format == AV_PIX_FMT_CUDA && (in->crop_left || in->crop_top))
+                download();
+
             AVFramePtr want = allocFrame();
-            int ret = av_frame_copy_props(want.get(), in);
+            ret = av_frame_copy_props(want.get(), in);
             if (ret < 0)
                 throw std::runtime_error("transcode: " + errorToString(ret));
             want->format = props_.pixelFormat;
@@ -1135,10 +1346,9 @@ namespace
                                     regularYuv(props_.pixelFormat);
             if (remodelled || props_.colorRange != AVCOL_RANGE_UNSPECIFIED)
                 want->color_range = props_.colorRange;
-            if (remodelled || props_.colorspace != AVCOL_SPC_UNSPECIFIED)
-                want->colorspace = props_.colorspace;
+            if (remodelled || colorspace != AVCOL_SPC_UNSPECIFIED)
+                want->colorspace = colorspace;
 
-            AVFramePtr downloaded;
             if (in->format == AV_PIX_FMT_CUDA)
             {
                 const auto* frames =
@@ -1158,52 +1368,143 @@ namespace
                 }
                 // Anything else (a stream that changes size or format
                 // midway) is converted on the CPU.
-                downloaded = allocFrame();
-                if ((ret = av_hwframe_transfer_data(downloaded.get(), in, 0)) < 0 ||
-                    (ret = av_frame_copy_props(downloaded.get(), in)) < 0)
-                    throw std::runtime_error("transcode: could not download a frame: " +
-                                             errorToString(ret));
-                in = downloaded.get();
+                download();
             }
 
             if (unchanged(want.get(), in))
                 return pixelsOf(in, props_);
 
-            if (!sws_)
+            // swscale writes a float gray in the 16..235 of its 8-bit
+            // formats, whatever the ranges. Full-range 16-bit gray in between
+            // holds black at 0 and white at 1.
+            AVFramePtr deep;
+            if (props_.pixelFormat == AV_PIX_FMT_GRAYF32 && !isGray(softwareFormat(in)))
             {
-                sws_.reset(sws_alloc_context());
-                if (!sws_)
-                    throw std::bad_alloc();
-                // Bicubic is libswscale's (and so vf_scale's) default; threads
-                // split the frame into slices without changing a byte.
-                const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-                av_opt_set_int(sws_.get(), "threads", std::min(8u, cores), 0);
+                deep = allocFrame();
+                if ((ret = av_frame_copy_props(deep.get(), want.get())) < 0)
+                    throw std::runtime_error("transcode: " + errorToString(ret));
+                deep->format = AV_PIX_FMT_GRAY16;
+                deep->width = in->width;
+                deep->height = in->height;
+                deep->color_range = AVCOL_RANGE_JPEG;
+                scale(deepSws_, deep.get(), in);
+                in = deep.get();
             }
-            // Empty planes: swscale fills them from its own buffer pool.
-            if ((ret = sws_scale_frame(sws_.get(), want.get(), in)) < 0)
-                throw std::runtime_error(
-                    std::string("transcode: could not convert ") +
-                    pixFmtName(static_cast<AVPixelFormat>(in->format)) +
-                    " " + std::to_string(in->width) + "x" + std::to_string(in->height) +
-                    " to " + pixFmtName(props_.pixelFormat) +
-                    ": " + errorToString(ret));
+            scale(sws_, want.get(), in);
             converted = true;
             return pixelsOf(want.get(), props_);
         }
 
-        // The frame turned upright by the autorotate filters (rotation_), as
-        // the CLI turns it: in a graph that ends in the encoder's format, so
+        // A gray (and alpha) frame in half or single floats (EXR, PFM), or of
+        // limited-range integers, in full-range 16 bits; clipped to 0..1 as
+        // swscale clips it.
+        static AVFramePtr grayAs16(const AVFrame* in, const AVPixFmtDescriptor& desc)
+        {
+            AVFramePtr out = allocFrame();
+            out->format = desc.nb_components > 1 ? AV_PIX_FMT_YA16 : AV_PIX_FMT_GRAY16;
+            out->width = in->width;
+            out->height = in->height;
+            int ret = av_frame_copy_props(out.get(), in);
+            if (ret < 0 || (ret = av_frame_get_buffer(out.get(), 0)) < 0)
+                throw std::runtime_error("transcode: " + errorToString(ret));
+            out->color_range = AVCOL_RANGE_JPEG;
+            const int depth = desc.comp[0].depth;
+            const int bytes = depth > 16 ? 4 : depth > 8 ? 2 : 1;
+            const bool bigEndian = desc.flags & AV_PIX_FMT_FLAG_BE;
+            const auto raw = [&](const uint8_t* p) -> uint32_t {
+                switch (bytes)
+                {
+                case 4: return bigEndian ? AV_RB32(p) : AV_RL32(p);
+                case 2: return bigEndian ? AV_RB16(p) : AV_RL16(p);
+                default: return *p;
+                }
+            };
+            const auto toInteger = [](float v) { // a NaN is black
+                return static_cast<uint16_t>(std::min(std::max(0.0f, v), 1.0f) * 65535.0f + 0.5f);
+            };
+            const auto convert = [&](int component, auto value) {
+                for (int y = 0; y < in->height; ++y)
+                {
+                    const uint8_t* row = in->data[0] + y * in->linesize[0];
+                    auto* dst = reinterpret_cast<uint16_t*>(out->data[0] + y * out->linesize[0]);
+                    for (int x = component; x < in->width * desc.nb_components;
+                         x += desc.nb_components)
+                        dst[x] = toInteger(value(raw(row + bytes * x)));
+                }
+            };
+            for (int component = 0; component < desc.nb_components; ++component)
+            {
+                if (desc.flags & AV_PIX_FMT_FLAG_FLOAT)
+                    convert(component, [&](uint32_t v) {
+                        return depth == 32 ? av_int2float(v)
+                                           : halfToFloat(static_cast<uint16_t>(v));
+                    });
+                else // the luma is limited, the alpha never
+                {
+                    const float black = component ? 0.0f : static_cast<float>(16 << (depth - 8));
+                    const float white = static_cast<float>(component ? (1 << depth) - 1
+                                                                     : 235 << (depth - 8));
+                    convert(component, [=](uint32_t v) {
+                        return (static_cast<float>(v) - black) / (white - black);
+                    });
+                }
+            }
+            return out;
+        }
+
+        // Up to 1.0 exact; anything above it, infinity and NaN included, only
+        // stays above it (grayAs16 clips). Negative values become 0.
+        static float halfToFloat(uint16_t half)
+        {
+            if (half & 0x8000)
+                return 0.0f;
+            const int exponent = half >> 10;
+            const float mantissa = static_cast<float>(half & 0x3ff);
+            return exponent ? std::ldexp(1024.0f + mantissa, exponent - 25)
+                            : std::ldexp(mantissa, -24);
+        }
+
+        void scale(std::unique_ptr<SwsContext, SwsContextDeleter>& sws, AVFrame* out,
+                   const AVFrame* in) const
+        {
+            if (!sws)
+            {
+                sws.reset(sws_alloc_context());
+                if (!sws)
+                    throw std::bad_alloc();
+                // Bicubic is libswscale's (and so vf_scale's) default; threads
+                // split the frame into slices without changing a byte, except
+                // in its yuv410p -> yuv420p, whose chroma breaks at each seam.
+                const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+                av_opt_set_int(sws.get(), "threads",
+                               in->format == AV_PIX_FMT_YUV410P ? 1 : std::min(8u, cores), 0);
+            }
+            // Empty planes: swscale fills them from its own buffer pool.
+            const int ret = sws_scale_frame(sws.get(), out, in);
+            if (ret < 0)
+                throw std::runtime_error(
+                    std::string("transcode: could not convert ") +
+                    pixFmtName(static_cast<AVPixelFormat>(in->format)) +
+                    " " + std::to_string(in->width) + "x" + std::to_string(in->height) +
+                    " to " + pixFmtName(static_cast<AVPixelFormat>(out->format)) +
+                    ": " + errorToString(ret));
+        }
+
+        // The frame through graphFilters_: turned upright by the autorotate
+        // filters (rotation_), as the CLI turns it, and its alpha in a mode
+        // the encoder takes. In a graph that ends in the encoder's format, so
         // any conversion happens there, where the CLI's happens (in front of
         // a transpose that cannot take a 4:2:2 source, behind it otherwise),
         // and prepare() finds nothing left to do. The graph is rebuilt when
         // the source changes size or format midway, as the CLI rebuilds its
         // own.
-        AVFrame* upright(AVFrame* in)
+        AVFrame* filtered(AVFrame* in)
         {
             const bool same =
                 graph_ && in->width == graphIn_.width && in->height == graphIn_.height &&
                 in->format == graphIn_.format && in->colorspace == graphIn_.colorspace &&
                 in->color_range == graphIn_.color_range &&
+                in->alpha_mode == graphIn_.alpha_mode &&
                 av_cmp_q(in->sample_aspect_ratio, graphIn_.sample_aspect_ratio) == 0;
             if (!same)
                 buildRotation(in);
@@ -1214,17 +1515,17 @@ namespace
                 ret = av_buffersink_get_frame(rotateOut_, rotated_.get());
             }
             if (ret < 0)
-                throw std::runtime_error("transcode: could not apply the display rotation (" +
-                                         rotation_ + "): " + errorToString(ret));
+                throw std::runtime_error("transcode: could not apply the filters (" +
+                                         graphFilters_ + "): " + errorToString(ret));
             return rotated_.get();
         }
 
         void buildRotation(const AVFrame* in)
         {
             RotationGraph built =
-                rotationGraph(rotationGraphFilters_, in->format, in->width, in->height,
+                rotationGraph(graphFilters_, in->format, in->width, in->height,
                               in->sample_aspect_ratio, src_.stream->time_base,
-                              in->colorspace, in->color_range);
+                              in->colorspace, in->color_range, in->alpha_mode);
             graph_ = std::move(built.graph);
             rotateIn_ = built.in;
             rotateOut_ = built.out;
@@ -1233,6 +1534,7 @@ namespace
             graphIn_.format = in->format;
             graphIn_.colorspace = in->colorspace;
             graphIn_.color_range = in->color_range;
+            graphIn_.alpha_mode = in->alpha_mode;
             graphIn_.sample_aspect_ratio = in->sample_aspect_ratio;
         }
 
@@ -1259,10 +1561,12 @@ namespace
         const int height_;
         const AVRational encoderTimeBase_;
         TimestampSplices splices_; // producer thread only
-        // The autorotate filters (autorotation) and their graph, producer
-        // thread only. graphIn_ holds the input the graph was built for.
+        // The autorotate filters (autorotation) and the graph for them or
+        // for the alpha mode, producer thread only. graphIn_ holds the input
+        // the graph was built for.
         std::string rotation_;
-        std::string rotationGraphFilters_; // rotation_, then the encoder's format
+        std::string graphFilters_; // rotation_, then the encoder's format
+        std::vector<AVAlphaMode> alphaModes_; // the encoder's; empty: any
         AVFilterGraphPtr graph_;
         AVFilterContext* rotateIn_ = nullptr;
         AVFilterContext* rotateOut_ = nullptr;
@@ -1271,9 +1575,12 @@ namespace
             int width = 0, height = 0, format = -1;
             AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
             AVColorRange color_range = AVCOL_RANGE_UNSPECIFIED;
+            AVAlphaMode alpha_mode = AVALPHA_MODE_UNSPECIFIED;
             AVRational sample_aspect_ratio{0, 1};
         } graphIn_;
         AVFramePtr rotated_ = allocFrame();
+        AVBufferRefPtr neutral_; // the chroma of grayAsItsRangeSays, producer thread only
+        int neutralDepth_ = 0;
         int64_t startTs_ = AV_NOPTS_VALUE;
         int64_t endTs_ = AV_NOPTS_VALUE;
         int64_t passthroughStartTs_ = AV_NOPTS_VALUE; // in the video's tb
@@ -1282,7 +1589,8 @@ namespace
         int64_t fileStartTs_ = AV_NOPTS_VALUE;       // in the video's tb
         int64_t fileStartUs_ = 0;                    // the same, in AV_TIME_BASE
         AVRational sarOverride_{0, 1}; // every decoded frame's, when num != 0
-        std::unique_ptr<SwsContext, SwsContextDeleter> sws_; // producer thread only
+        std::unique_ptr<SwsContext, SwsContextDeleter> sws_;     // producer thread only
+        std::unique_ptr<SwsContext, SwsContextDeleter> deepSws_; // the same
         int64_t direct_ = 0;     // producer thread only
         int64_t converted_ = 0;  // producer thread only
         int64_t originTs_ = AV_NOPTS_VALUE; // producer thread only
@@ -1317,6 +1625,250 @@ namespace
         bool cancelled_ = false;
         std::exception_ptr error_;
     };
+
+    // Codecs that can say their primaries and transfer in the stream.
+    bool codesColour(AVCodecID id)
+    {
+        switch (id)
+        {
+        case AV_CODEC_ID_H264:
+        case AV_CODEC_ID_HEVC:
+        case AV_CODEC_ID_VVC:
+        case AV_CODEC_ID_AV1:
+        case AV_CODEC_ID_PNG:
+        case AV_CODEC_ID_APNG:
+        case AV_CODEC_ID_MPEG2VIDEO:
+        case AV_CODEC_ID_PRORES:
+        case AV_CODEC_ID_DIRAC:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Those that can hold HDR metadata there as well.
+    bool codesHdrMetadata(AVCodecID id)
+    {
+        return codesColour(id) && id != AV_CODEC_ID_MPEG2VIDEO && id != AV_CODEC_ID_PRORES &&
+               id != AV_CODEC_ID_DIRAC;
+    }
+
+    // The properties of the source's first frame (its pixels are damaged).
+    // Null when it cannot be decoded here (transcodeFrom reports that) or
+    // does not come soon: a stream cut before its first keyframe can go on
+    // for seconds. Moves `src` on.
+    AVFramePtr firstFrame(Source& src)
+    {
+        const AVCodecParameters* par = src.stream->codecpar;
+        const AVCodec* codec = avcodec_find_decoder(par->codec_id);
+        AVCodecContextPtr dec(codec ? avcodec_alloc_context3(codec) : nullptr);
+        AVPacketPtr pkt(av_packet_alloc());
+        if (!dec || !pkt || avcodec_parameters_to_context(dec.get(), par) < 0)
+            return nullptr;
+        dec->thread_count = 1; // the first frame, without a frame's delay per thread
+        dec->skip_loop_filter = AVDISCARD_ALL;
+        dec->skip_idct = AVDISCARD_ALL;
+        if (avcodec_open2(dec.get(), codec, nullptr) < 0)
+            return nullptr;
+        AVFramePtr frame = allocFrame();
+        // More pictures (or fields) than any codec holds back to reorder them.
+        constexpr int kMaxVideoPackets = 40;
+        constexpr int kMaxPackets = 2000;
+        for (int packets = 0, video = 0; packets < kMaxPackets && video < kMaxVideoPackets;
+             ++packets)
+        {
+            const int read = av_read_frame(src.fmt.get(), pkt.get());
+            const bool ours = read >= 0 && pkt->stream_index == src.stream->index;
+            if (read < 0 || ours)
+                avcodec_send_packet(dec.get(), ours ? pkt.get() : nullptr);
+            video += ours;
+            av_packet_unref(pkt.get());
+            if (avcodec_receive_frame(dec.get(), frame.get()) >= 0)
+                return frame;
+            if (read < 0)
+                break;
+        }
+        return nullptr;
+    }
+
+    // Completes the source's colour tags and returns the HDR metadata of a
+    // PQ, HLG or BT.2020 source, as the Encoder takes it (see
+    // SourceSideData.hpp). The CLI reads both from the first frame. Here that
+    // is decoded only when it can say more than the container: Matroska may
+    // name the matrix alone, and HEVC and H.264 often have the metadata in
+    // the stream alone. (With no tag in the container at all, FFmpeg's probe
+    // has taken the stream's.) Moves `src` on.
+    std::string settleSourceColour(Source& src)
+    {
+        AVCodecParameters* par = src.stream->codecpar;
+        const auto isHdr = [&] {
+            return par->color_trc == AVCOL_TRC_SMPTE2084 ||
+                   par->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
+                   par->color_primaries == AVCOL_PRI_BT2020;
+        };
+        AVFramePtr frame = allocFrame();
+        int found = 0;
+        for (const auto [packetType, frameType] :
+             {std::pair{AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+                        AV_FRAME_DATA_MASTERING_DISPLAY_METADATA},
+              std::pair{AV_PKT_DATA_CONTENT_LIGHT_LEVEL, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL},
+              std::pair{AV_PKT_DATA_AMBIENT_VIEWING_ENVIRONMENT,
+                        AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT}})
+        {
+            const AVPacketSideData* sd = av_packet_side_data_get(
+                par->coded_side_data, par->nb_coded_side_data, packetType);
+            if (!sd)
+                continue;
+            AVFrameSideData* copy = av_frame_new_side_data(frame.get(), frameType, sd->size);
+            if (!copy)
+                throw std::bad_alloc();
+            std::memcpy(copy->data, sd->data, sd->size);
+            found += frameType != AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT; // rare
+        }
+
+        dropReservedTags(*par);
+        const int tags = (par->color_trc != AVCOL_TRC_UNSPECIFIED) +
+                         (par->color_primaries != AVCOL_PRI_UNSPECIFIED) +
+                         (par->color_space != AVCOL_SPC_UNSPECIFIED);
+        if (((tags == 1 || tags == 2) && codesColour(par->codec_id)) ||
+            (isHdr() && found < 2 && codesHdrMetadata(par->codec_id)))
+            if (AVFramePtr first = firstFrame(src))
+            {
+                frame = std::move(first);
+                dropReservedTags(*frame);
+                if (frame->color_primaries != AVCOL_PRI_UNSPECIFIED)
+                    par->color_primaries = frame->color_primaries;
+                if (frame->color_trc != AVCOL_TRC_UNSPECIFIED)
+                    par->color_trc = frame->color_trc;
+                if (frame->colorspace != AVCOL_SPC_UNSPECIFIED)
+                    par->color_space = frame->colorspace;
+                if (frame->color_range != AVCOL_RANGE_UNSPECIFIED)
+                    par->color_range = frame->color_range;
+            }
+        frame->color_primaries = par->color_primaries;
+        frame->color_trc = par->color_trc;
+        return isHdr() ? packSourceSideData(frame.get()) : std::string();
+    }
+
+    // What NVENC gets for a format it does not take: VideoEncoder's choice
+    // (nvencStandIns in Encoder.cpp), but 4:2:0 for RGB, as NVENC codes the
+    // RGB formats it does take.
+    AVPixelFormat nvencStandIn(const AVCodec* enc, AVPixelFormat asked)
+    {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(asked);
+        const bool fullChroma = regularYuv(asked) && !desc->log2_chroma_w &&
+                                !desc->log2_chroma_h && enc->id != AV_CODEC_ID_AV1;
+        const bool deep = desc->comp[0].depth > 8 && enc->id != AV_CODEC_ID_H264;
+        if (fullChroma)
+            return deep ? AV_PIX_FMT_YUV444P10MSBLE : AV_PIX_FMT_YUV444P;
+        return deep ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    }
+
+    // The format the encoder is opened with, one it takes, so that the tags
+    // are for the frames it gets: `asked` or the closest to it, or without
+    // one the CLI's choice, the source's own when the encoder takes it, else
+    // the closest it does.
+    AVPixelFormat encoderFormat(const AVCodec* enc, const Source& src,
+                                const std::string& rotation, std::optional<AVPixelFormat> asked)
+    {
+        const bool nvenc = nvenc::isNvencCodec(enc->name);
+        const AVCodecParameters* par = src.stream->codecpar;
+        const auto srcFmt = static_cast<AVPixelFormat>(par->format);
+        // NVENC lists its hardware input formats (cuda, d3d11) as well, and
+        // planar RGB (gbrp, gbrp16le), which nelux cannot hand it as CUDA
+        // frames.
+        std::vector<AVPixelFormat> fmts = encoderPixelFormats(enc);
+        std::erase_if(fmts, [&](AVPixelFormat f) {
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(f);
+            return !desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) ||
+                   (nvenc && !nvenc::takesFormat(enc, f));
+        });
+        const auto listed = [&](AVPixelFormat f) {
+            return fmts.empty() || std::find(fmts.begin(), fmts.end(), f) != fmts.end();
+        };
+        const auto closest = [&](AVPixelFormat to, bool alpha) {
+            fmts.push_back(AV_PIX_FMT_NONE);
+            return avcodec_find_best_pix_fmt_of_list(fmts.data(), to, alpha, nullptr);
+        };
+
+        if (asked)
+        {
+            if (listed(*asked))
+                return *asked;
+            AVPixelFormat taken;
+            if (nvenc)
+                taken = nvencStandIn(enc, *asked);
+            else
+            {
+                // As the CLI picks for -pix_fmt, among the formats swscale
+                // writes (never pal8).
+                std::erase_if(fmts, [](AVPixelFormat f) { return !sws_isSupportedOutput(f); });
+                taken = closest(*asked, av_pix_fmt_desc_get(*asked)->nb_components % 2 == 0);
+            }
+            if (taken == AV_PIX_FMT_NONE)
+                return *asked; // smc, msrle: pal8 alone, which transcodeFrom refuses
+            NELUX_WARN("{} does not take pixel format {}; using {}", enc->name,
+                       pixFmtName(*asked), pixFmtName(taken));
+            return taken;
+        }
+
+        if (nvenc && enc->id == AV_CODEC_ID_H264)
+            // Few GPUs code 10-bit H.264: only when it is asked for.
+            std::erase_if(fmts, [](AVPixelFormat f) {
+                return av_pix_fmt_desc_get(f)->comp[0].depth > 8;
+            });
+        if (rotation.empty() && listed(srcFmt))
+            return srcFmt;
+        if (rotation.empty() && nvenc)
+            // Not the CLI's pick (gbrp for RGB, which nelux cannot upload):
+            // the closest of the formats nelux feeds NVENC (bgr0 for RGB).
+            return closest(srcFmt, hasAlpha(srcFmt));
+        // The CLI's graph picks it: the autorotate filters (if any),
+        // then the encoder's formats (any, for an encoder that lists
+        // none), and the format the graph settles on. Its pick_format is
+        // not avcodec_find_best_pix_fmt_of_list: it counts a format with
+        // an even number of components as alpha (pal8, whose palette has
+        // alpha, as none), keeps only the formats swscale can write
+        // (never pal8) and takes the first of equal candidates in enum
+        // order (gbrp10be before gbrp10le, rgb24 before gbrp). Like the
+        // CLI's, the format filter holds the encoder's alpha modes.
+        std::string filters = rotation;
+        if (!fmts.empty())
+            filters += (filters.empty() ? "" : ",") +
+                       encoderFormatFilter(fmts, AVCOL_RANGE_UNSPECIFIED, encoderAlphaModes(enc));
+        return static_cast<AVPixelFormat>(av_buffersink_get_format(
+            rotationGraph(filters, srcFmt, par->width, par->height, par->sample_aspect_ratio,
+                          src.stream->time_base,
+                          swscaleMatrix(par->color_space).value_or(AVCOL_SPC_UNSPECIFIED),
+                          par->color_range, par->alpha_mode)
+                .out));
+    }
+
+    // Do readers of gray from this codec in this muxer learn that it is
+    // limited range? Without a tag they take gray as full range. Measured
+    // with every encoder of this build that takes gray and every muxer that
+    // takes it.
+    bool limitedGrayReachesReader(const AVCodec* enc, const char* muxer)
+    {
+        switch (enc->id)
+        {
+        case AV_CODEC_ID_H264:
+        case AV_CODEC_ID_HEVC:
+        case AV_CODEC_ID_VVC:
+        case AV_CODEC_ID_AV1:
+            return true;
+        case AV_CODEC_ID_GIF: // read back as RGB
+        case AV_CODEC_ID_CINEPAK:
+            return false;
+        default:
+            break;
+        }
+        // The other containers with a range (mp4) write it only beside a
+        // matrix, primaries or transfer.
+        const std::string name = muxer ? muxer : "";
+        return encoderTakesRange(enc, AVCOL_RANGE_MPEG) &&
+               (name == "matroska" || name == "mxf" || name == "yuv4mpegpipe");
+    }
 } // namespace
 
 py::dict transcodeSettings(const std::string& source, const std::string& outputPath,
@@ -1338,77 +1890,29 @@ py::dict transcodeSettings(const std::string& source, const std::string& outputP
             "VideoEncoder.encode_frame for it.");
 
     Source src;
+    std::string sideData;
     {
         py::gil_scoped_release release;
         src = openSource(source);
+        sideData = settleSourceColour(src);
     }
     const AVCodecParameters* par = src.stream->codecpar;
-    auto srcFmt = static_cast<AVPixelFormat>(par->format);
+    const auto srcFmt = static_cast<AVPixelFormat>(par->format);
     if (srcFmt == AV_PIX_FMT_NONE)
         throw std::invalid_argument("transcode: the pixel format of '" + source +
                                     "' is unknown");
     const Autorotation rotation = autorotation(src.stream);
+    const AVOutputFormat* muxer =
+        av_guess_format(inferContainerFormatForFile(outputPath).c_str(), nullptr, nullptr);
 
-    // The CLI's choice: the source's own format when the encoder takes it,
-    // else the closest it does.
-    AVPixelFormat outFmt = srcFmt;
+    std::optional<AVPixelFormat> asked;
     if (pixelFormat)
     {
-        outFmt = av_get_pix_fmt(pixelFormat->c_str());
-        if (outFmt == AV_PIX_FMT_NONE)
+        asked = av_get_pix_fmt(pixelFormat->c_str());
+        if (*asked == AV_PIX_FMT_NONE)
             throw std::invalid_argument("Unknown pixel_format '" + *pixelFormat + "'");
     }
-    else
-    {
-        // NVENC lists its hardware input formats (cuda, d3d11) as well, and
-        // planar RGB (gbrp, gbrp16le), which nelux cannot hand it as CUDA
-        // frames: it would encode those as NV12. Its choice is the closest
-        // format it does take.
-        std::vector<AVPixelFormat> fmts = encoderPixelFormats(enc);
-        std::erase_if(fmts, [&](AVPixelFormat f) {
-            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(f);
-            return !desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) ||
-                   (nvenc::isNvencCodec(name) && !nvenc::takesFormat(enc, f));
-        });
-        const bool converts =
-            !fmts.empty() && std::find(fmts.begin(), fmts.end(), srcFmt) == fmts.end();
-        if (rotation.filters.empty() && converts && nvenc::isNvencCodec(name))
-        {
-            // Not the CLI's pick (gbrp for RGB, which nelux cannot upload):
-            // the closest of the formats nelux feeds NVENC (bgr0 for RGB).
-            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(srcFmt);
-            fmts.push_back(AV_PIX_FMT_NONE);
-            outFmt = avcodec_find_best_pix_fmt_of_list(
-                fmts.data(), srcFmt, desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA), nullptr);
-        }
-        else if (!rotation.filters.empty() || converts)
-        {
-            // The CLI's graph picks it: the autorotate filters (if any),
-            // then the encoder's formats (any, for an encoder that lists
-            // none), and the format the graph settles on. Its pick_format is
-            // not avcodec_find_best_pix_fmt_of_list: it counts a format with
-            // an even number of components as alpha (pal8, whose palette has
-            // alpha, as none), keeps only the formats swscale can write
-            // (never pal8) and takes the first of equal candidates in enum
-            // order (gbrp10be before gbrp10le, rgb24 before gbrp). Like the
-            // CLI's, the format filter holds the encoder's alpha modes.
-            std::string filters = rotation.filters;
-            if (!fmts.empty())
-                filters += (filters.empty() ? "" : ",") +
-                           encoderFormatFilter(fmts, AVCOL_RANGE_UNSPECIFIED,
-                                               encoderAlphaModes(enc));
-            outFmt = static_cast<AVPixelFormat>(av_buffersink_get_format(
-                rotationGraph(filters, srcFmt, par->width, par->height,
-                              par->sample_aspect_ratio, src.stream->time_base,
-                              par->color_space, par->color_range)
-                    .out));
-        }
-    }
-
-    // What the Encoder opens NVENC with when it is given a format it does not
-    // feed it as is (an explicit pixel_format="gbrp"): the tags are for that.
-    if (nvenc::isNvencCodec(name) && !nvenc::takesFormat(enc, outFmt))
-        outFmt = AV_PIX_FMT_NV12;
+    const AVPixelFormat outFmt = encoderFormat(enc, src, rotation.filters, asked);
 
     // Tags as integers: av_opt_set takes them, unspecified included, which
     // the named forms do not all accept.
@@ -1416,7 +1920,23 @@ py::dict transcodeSettings(const std::string& source, const std::string& outputP
     auto tag = [&](const char* key, int value) { options[key] = std::to_string(value); };
     tag("color_primaries", par->color_primaries);
     tag("color_trc", par->color_trc);
-    if (!regularYuv(outFmt))
+    if (outFmt == srcFmt && isGray(srcFmt) &&
+        (par->color_range != AVCOL_RANGE_MPEG ||
+         limitedGrayReachesReader(enc, muxer ? muxer->name : nullptr)))
+    {
+        // Gray passing through keeps its samples, so also the range they are
+        // in and the matrix tag, as the CLI keeps them; an untagged one is
+        // full range, and a limited one the output cannot call that is
+        // expanded (below). Not the RGB matrix a gray PNG decodes with, which
+        // libx264 refuses beside gray.
+        tag("colorspace", par->color_space == AVCOL_SPC_RGB ? AVCOL_SPC_UNSPECIFIED
+                                                            : par->color_space);
+        tag("color_range", par->color_range != AVCOL_RANGE_UNSPECIFIED &&
+                                   encoderTakesRange(enc, par->color_range)
+                               ? par->color_range
+                               : fixedColourTags(srcFmt).second);
+    }
+    else if (!regularYuv(outFmt))
     {
         // RGB or gray: the CLI's format negotiation tags the frames as such
         // (the RGB matrix, full range) whatever the source's, converted or
@@ -1443,8 +1963,11 @@ py::dict transcodeSettings(const std::string& source, const std::string& outputP
             tag("color_range", par->color_range);
     }
     // Converted frames lose their chroma location (vf_scale's default), so
-    // the CLI tags it only when the format passes through.
-    if (outFmt == srcFmt)
+    // the CLI tags it only when the format passes through, in a range the
+    // encoder takes (YUV in another one is converted).
+    if (outFmt == srcFmt &&
+        (par->color_range == AVCOL_RANGE_UNSPECIFIED || !regularYuv(srcFmt) ||
+         encoderTakesRange(enc, par->color_range)))
         tag("chroma_sample_location", par->chroma_location);
     // A quarter turn (autorotate's transpose) swaps the size and inverts the
     // sample aspect ratio, as it does for the CLI.
@@ -1463,14 +1986,14 @@ py::dict transcodeSettings(const std::string& source, const std::string& outputP
     // read as one a person typed (frameRateFromDouble), 1199/40 snapped to
     // NTSC 30000/1001 and a phone's 5400000/179267 cut to a numerator of
     // 1e6.
-    const AVOutputFormat* muxer =
-        av_guess_format(inferContainerFormatForFile(outputPath).c_str(), nullptr, nullptr);
     const AVRational rate =
         cliFrameRate(av_guess_frame_rate(src.fmt.get(), src.stream, nullptr), enc,
                      cliFpsMode(muxer, src.fmt.get()));
     if (rate.num > 0 && rate.den > 0)
         settings["_frame_rate"] = py::make_tuple(rate.num, rate.den);
     settings["pixel_format"] = av_get_pix_fmt_name(outFmt);
+    if (!sideData.empty())
+        settings["_source_side_data"] = sideData;
     settings["options"] = options;
     return settings;
 }
