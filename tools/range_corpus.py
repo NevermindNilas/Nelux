@@ -583,7 +583,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     # Allows an enclosing CI deadline to stop this controller and, through
-    # bounded_process's cleanup, its active worker and FFmpeg children.
+    # bounded_workers's cleanup, its active workers and FFmpeg children.
     if "_worker" not in sys.argv[1:2]:
         def terminate(signum, frame):
             raise SystemExit(128 + signum)
