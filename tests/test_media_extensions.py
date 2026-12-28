@@ -1,6 +1,7 @@
 """Media APIs compared with independent FFmpeg reference output."""
 
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -432,6 +433,125 @@ def test_nvjpeg_rejects_truncation_past_a_thumbnail_eoi(height, width):
     with pytest.raises(RuntimeError, match="complete JPEG"):
         nelux.decode_image(data[:len(data) * 2 // 3], device="cuda", region=(0, 0, 8, 8))
     assert nelux.decode_image(data, device="cuda", region=(1, 2, 3, 4)).shape == (4, 3, 3)
+
+
+@pytest.fixture
+def torch_threads():
+    before = torch.get_num_threads()
+    yield torch.set_num_threads
+    torch.set_num_threads(before)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires CUDA-enabled Nelux and PyTorch")
+def test_nvjpeg_batch_is_the_same_at_any_thread_count_and_from_paths(tmp_path, torch_threads):
+    # Small images (batched decoder), large ones (GPU Huffman) and regions, mixed.
+    encoded = [_textured_jpeg(40 + 9 * i, 200 - 7 * i, subsampling=("444", "422", "420")[i % 3], seed=i)
+               for i in range(20)]
+    encoded[3:3] = [_textured_jpeg(1100, 1301, seed=50), _textured_jpeg(1440, 2560, subsampling="420", seed=51)]
+    encoded.append(_textured_jpeg(900, 1300, seed=52))
+    regions = [None] * len(encoded)
+    regions[0], regions[4], regions[10] = (5, 7, 30, 20), (1000, 600, 300, 200), (1, 2, 3, 4)
+    paths = []
+    for i, data in enumerate(encoded):
+        paths.append(tmp_path / f"im\u00e4ge {i}.jpg")
+        paths[-1].write_bytes(data)
+    mixed = [str(p) if i % 3 == 0 else p if i % 3 == 1 else encoded[i] for i, p in enumerate(paths)]
+    torch_threads(1)
+    single = nelux.decode_images(encoded, device="cuda", region=regions)
+    for i in (0, 3, 4, 10, 22):
+        assert torch.equal(nelux.decode_image(encoded[i], device="cuda", region=regions[i]), single[i])
+    for threads in (2, 3, 16):
+        torch_threads(threads)
+        for sources in (encoded, paths, mixed):
+            images = nelux.decode_images(sources, device="cuda", region=regions)
+            assert all(torch.equal(a, b) for a, b in zip(images, single, strict=True))
+    # Batches of changing size from several threads, each on its own CUDA stream.
+    def decode(seed):
+        with torch.cuda.stream(torch.cuda.Stream()):
+            count = 1 + seed * 5 % len(encoded)
+            images = nelux.decode_images(paths[:count], device="cuda", region=regions[:count])
+            return all(torch.equal(a, b) for a, b in zip(images, single))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(decode, range(12)))
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires CUDA-enabled Nelux and PyTorch")
+def test_nvjpeg_batch_errors_name_the_first_bad_source(tmp_path, torch_threads):
+    torch_threads(4)
+    good = tmp_path / "good.jpg"
+    good.write_bytes(_textured_jpeg(120, 90))
+    cut = tmp_path / "cut.jpg"
+    cut.write_bytes(good.read_bytes()[:900])
+    empty = tmp_path / "empty.jpg"
+    empty.write_bytes(b"")
+    missing = tmp_path / "missing.jpg"
+    want = nelux.decode_image(good, device="cuda")
+    for _ in range(5):
+        with pytest.raises(FileNotFoundError) as error:
+            nelux.decode_images([good] * 6 + [missing, cut, good], device="cuda")
+        assert error.value.filename == str(missing)
+        with pytest.raises(RuntimeError, match="complete JPEG"):
+            nelux.decode_images([good, cut] + [good] * 6, device="cuda", region=[None, None, (0, 0, 91, 1)] + [None] * 5)
+        with pytest.raises(ValueError, match="outside the 90x120"):
+            nelux.decode_images([good, good, cut], device="cuda", region=[None, (0, 0, 91, 1), None])
+    with pytest.raises(OSError):
+        nelux.decode_image(tmp_path, device="cuda")
+    with pytest.raises(RuntimeError, match="complete JPEG"):
+        nelux.decode_image(empty, device="cuda")
+    with pytest.raises(ValueError, match="null"):
+        nelux.decode_images([good.read_bytes(), "a\0b"], device="cuda")
+    # Headers that pass, Huffman tables that do not: nvJPEG fails mid-batch.
+    for size in ((120, 90), (1100, 1301)):
+        broken = bytearray(_textured_jpeg(*size))
+        table = broken.index(b"\xff\xc4")
+        broken[table + 5:table + 21] = b"\xff" * 16
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="nvJPEG"):
+                nelux.decode_images([good] * 5 + [bytes(broken)] + [good] * 5, device="cuda")
+            assert all(torch.equal(image, want) for image in nelux.decode_images([good] * 11, device="cuda"))
+    assert all(torch.equal(image, want) for image in nelux.decode_images([good] * 9, device="cuda"))
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires CUDA-enabled Nelux and PyTorch")
+def test_nvjpeg_lanes_follow_the_thread_count_and_image_size(torch_threads):
+    from nelux.images import _image_cache
+    small, uhd = _textured_jpeg(64, 64), _textured_jpeg(2160, 3840, subsampling="420")
+    device = torch.cuda.current_device()
+
+    def lanes(threads, sources):
+        torch_threads(threads)
+        nelux.decode_images(sources, device="cuda")
+        return _image_cache().lanes(device)
+
+    _image_cache().clear()
+    assert lanes(4, [small]) == 1
+    assert lanes(8, [uhd] * 6) == 4
+    assert lanes(4, [small] * 9) == 4
+    assert lanes(16, [small] * 9) == 8
+    assert lanes(1, [small] * 9) == 1
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires CUDA-enabled Nelux and PyTorch")
+def test_cuda_decodes_rgb_jpegs_from_files_and_pipes(tmp_path):
+    # An Adobe marker with transform 0: RGB samples, which the CPU decodes.
+    jpeg = _textured_jpeg(64, 80)
+    rgb = jpeg[:2] + b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00" + jpeg[2:]
+    want = nelux.decode_image(rgb, device="cuda")
+    assert not torch.equal(want, nelux.decode_image(jpeg, device="cuda"))
+    path = tmp_path / "rgb.jpg"
+    path.write_bytes(rgb)
+    images = nelux.decode_images([jpeg, path, str(path)], device="cuda")
+    assert torch.equal(images[1], want) and torch.equal(images[2], want)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo.jpg"
+        os.mkfifo(fifo)
+        # In a child process, so that a second read of the pipe fails the test, not hangs it.
+        code = ("import sys, threading, pathlib, torch, nelux; p = pathlib.Path(sys.argv[1]);"
+                "threading.Thread(target=p.write_bytes, args=(pathlib.Path(sys.argv[2]).read_bytes(),), daemon=True).start();"
+                "a = nelux.decode_image(p, device='cuda'); b = nelux.decode_image(sys.argv[2], device='cuda');"
+                "assert torch.equal(a, b)")
+        subprocess.run([sys.executable, "-c", code, str(fifo), str(path)], check=True, timeout=60,
+                       cwd=Path(__file__).resolve().parents[1])
 
 
 def test_decode_region_copies_out_and_rejects_bad_regions():

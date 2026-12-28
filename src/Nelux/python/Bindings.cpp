@@ -8,10 +8,13 @@
 #include "ImageCodec.hpp"
 #include "ImageDecode.hpp"
 #include "JpegCodec.hpp"
+#include <cerrno>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <pybind11/stl/filesystem.h>
 #include <TensorCaster.hpp>
 
 #ifdef NELUX_ENABLE_CUDA
@@ -190,7 +193,30 @@ PYBIND11_MODULE(_nelux, m)
     // torch is imported first (nelux/__init__.py); cache its tensor type.
     nelux::python::initTensorInterop();
     nelux::python::registerTorchErrorTranslator();
-    m.def("_decode_jpegs_cuda", &nelux::decodeJpegsCUDA, py::call_guard<py::gil_scoped_release>());
+    // Bytes are decoded in place, which their immutability allows; the argument
+    // holds them until the call returns. Paths are read by the decoder's threads.
+    m.def("_decode_jpegs_cuda", [](const std::vector<std::variant<py::bytes, std::filesystem::path>>& encoded,
+                                   const std::vector<std::optional<std::array<int, 4>>>& regions, int device,
+                                   nelux::ImageCodecCache& cache) {
+        std::vector<nelux::EncodedImage> sources;
+        sources.reserve(encoded.size());
+        for (const auto& source : encoded) {
+            if (const auto* bytes = std::get_if<py::bytes>(&source))
+                sources.push_back({{PyBytes_AS_STRING(bytes->ptr()), static_cast<size_t>(PyBytes_GET_SIZE(bytes->ptr()))}, std::nullopt});
+            else
+                sources.push_back({{}, std::get<std::filesystem::path>(source)});
+        }
+        try {
+            py::gil_scoped_release release;
+            return nelux::decodeJpegsCUDA(sources, regions, device, cache);
+        } catch (const nelux::FileReadError& error) {
+            // The OSError subclass that open() would raise.
+            const py::str name(py::cast(error.path));
+            errno = error.code ? error.code : EIO;
+            PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, name.ptr());
+            throw py::error_already_set();
+        }
+    });
     m.def("_decode_image_cpu", [](std::optional<py::bytes> encoded, const std::string& source, int channels, bool force8Bit) {
         std::optional<std::string> data;
         if (encoded) data = std::string(*encoded);
@@ -310,7 +336,8 @@ PYBIND11_MODULE(_nelux, m)
 #endif
     py::class_<nelux::ImageCodecCache>(m, "_ImageCodecCache")
         .def(py::init<>())
-        .def("clear", &nelux::ImageCodecCache::clear, py::call_guard<py::gil_scoped_release>());
+        .def("clear", &nelux::ImageCodecCache::clear, py::call_guard<py::gil_scoped_release>())
+        .def("lanes", &nelux::ImageCodecCache::lanes); // Test hook.
     py::class_<nelux::AudioDecoder>(m, "_AudioDecoder")
         .def(py::init<const std::string&, int, int, int, int>(),
              py::call_guard<py::gil_scoped_release>())

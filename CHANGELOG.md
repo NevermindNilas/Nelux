@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`decode_images(..., device="cuda")` decodes a batch on several threads**, up
+  to `torch.get_num_threads()` and at most 8, each with its own nvJPEG state.
+  nvJPEG itself decodes a batch on one thread. Files are read on the same
+  threads, straight into the buffer nvJPEG parses, and `bytes` are no longer
+  copied. The pixels are the same at any thread count. Each further state holds
+  its own device memory, so large images use fewer; after a lower
+  `torch.set_num_threads` the next call frees the rest.
+
 ## [0.28.0] - 2026-12-26
 
 Every pixel format, colour tag and container was compared with FFmpeg and with

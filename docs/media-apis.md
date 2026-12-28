@@ -81,12 +81,20 @@ image alive. Either way the pixels equal the whole decode's.
 
 CUDA decoding accepts complete grayscale/RGB JPEG bitstreams and emits RGB
 uint8; a bitstream whose scans do not reach an EOI raises `RuntimeError`. It
-reads encoded input directly into host memory without a temporary file and
+reads files straight into the host memory nvJPEG parses, uses `bytes` in place, and
 writes directly into CUDA output tensors on the current PyTorch stream. Images
 larger than 512x512x3 decoded bytes (NVIDIA's rule) with at least 128 KiB of
 bitstream use nvJPEG's GPU Huffman decoder; the rest are gathered into one
 nvJPEG batch with CPU Huffman decoding, which is faster for small bitstreams,
-especially while the GPU is busy. Both give the same pixels. Handle and state caches are per thread and device.
+especially while the GPU is busy. Both give the same pixels.
+
+A batch is read and decoded on up to `torch.get_num_threads()` threads, at most
+8, each with its own nvJPEG state; the pixels do not depend on the count. Every
+state keeps its device and pinned buffers for the next call, outside PyTorch's
+allocator, so images decoded one at a time (regions, and those on the GPU
+Huffman decoder) take fewer threads when large: up to four at 4K, one at 8K.
+After `torch.set_num_threads(1)` the next call frees all states but one. Handle
+and state caches are per calling thread and device.
 Calls synchronize before releasing host bitstreams and reusing codec state;
 the API does not promise asynchronous host return. EXIF orientation is not
 applied by the nvJPEG path. Other image formats use the CPU API.

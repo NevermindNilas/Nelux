@@ -1,11 +1,19 @@
 #include <ImageCodec.hpp>
 #ifdef NELUX_ENABLE_CUDA
 #include <CudaStream.hpp>
+#include <WorkerPool.hpp>
 #include <nvjpeg.h>
-#include <filesystem>
-#include <cstdlib>
-#include <unordered_map>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #include <cstdint>
 #include <cstring>
 #ifdef _WIN32
@@ -174,28 +182,40 @@ struct Decoupled {
     }
 };
 
+// What one thread decodes with. nvJPEG's library handle may be shared between
+// threads, its decoder states and buffers may not.
+struct Lane {
+    nvjpegHandle_t handle;
+    nvjpegJpegState_t decoder = nullptr;
+    std::unique_ptr<Decoupled> decoupled;  // Created on the first image that needs it.
+    int batchSize = 0;
+    int slot = 0;  // The Decoupled buffer pair the next image takes.
+    explicit Lane(nvjpegHandle_t value) : handle(value) {
+        checkJpeg(api().nvjpegJpegStateCreate(handle, &decoder));
+    }
+    ~Lane() {
+        decoupled.reset();
+        api().nvjpegJpegStateDestroy(decoder);
+    }
+    Lane(const Lane&) = delete;
+    Lane& operator=(const Lane&) = delete;
+};
+
 struct Context {
     nvjpegHandle_t handle = nullptr;
-    nvjpegJpegState_t decoder = nullptr;
     nvjpegEncoderState_t encoder = nullptr;
     nvjpegEncoderParams_t params = nullptr;
-    std::unique_ptr<Decoupled> decoupled;  // Created on the first image that needs it.
-    int device, batchSize = 0;
-    explicit Context(int value) : device(value) {
-        auto& a = api();
-        checkJpeg(a.nvjpegCreateSimple(&handle));
-        try { checkJpeg(a.nvjpegJpegStateCreate(handle, &decoder)); }
-        catch (...) { a.nvjpegDestroy(handle); throw; }
-    }
+    std::vector<std::unique_ptr<Lane>> lanes;  // As many as the widest decode so far used.
+    int device;
+    explicit Context(int value) : device(value) { checkJpeg(api().nvjpegCreateSimple(&handle)); }
     ~Context() {
         int previous = 0;
         cudaGetDevice(&previous);
         cudaSetDevice(device);
         auto& a = api();
-        decoupled.reset();
+        lanes.clear();
         if (params) a.nvjpegEncoderParamsDestroy(params);
         if (encoder) a.nvjpegEncoderStateDestroy(encoder);
-        a.nvjpegJpegStateDestroy(decoder);
         a.nvjpegDestroy(handle);
         cudaSetDevice(previous);
     }
@@ -239,7 +259,7 @@ bool prefersGpuHuffman(int width, int height, nvjpegChromaSubsampling_t subsampl
 // an error: it takes every image for full-range YCbCr, but RGB samples (Adobe
 // transform 0, or component ids 'R', 'G', 'B') and FFmpeg's limited-range files
 // (a "CS=ITU601" comment) are not. The rules are those of FFmpeg's decoder.
-bool completeJpeg(const std::string& bytes, bool& cpuOnly)
+bool completeJpeg(std::string_view bytes, bool& cpuOnly)
 {
     const auto* data = reinterpret_cast<const unsigned char*>(bytes.data());
     const size_t size = bytes.size();
@@ -289,6 +309,49 @@ bool gpuHuffmanUnsupported(nvjpegStatus_t status)
     return status == NVJPEG_STATUS_JPEG_NOT_SUPPORTED || status == NVJPEG_STATUS_ARCH_MISMATCH ||
            status == NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;
 }
+
+// Every lane keeps its own device and pinned buffers, so their number is bounded
+// whatever torch's thread count, and by size too: a lane holds about 11 bytes of
+// device memory per pixel of the largest image it decoded on its own, 380 MB at
+// 8K. (Batched images are split between lanes, which adds little.) The bound
+// leaves eight lanes for 1080p, four for 4K and one for 8K.
+constexpr int maxLanes = 8;
+constexpr int64_t maxLanePixels = int64_t(32) << 20;
+
+struct FileBytes {
+    std::unique_ptr<char[]> data;
+    size_t size = 0;
+};
+FileBytes readFile(const std::filesystem::path& path)
+{
+    struct Closer { void operator()(std::FILE* file) const { std::fclose(file); } };
+    errno = 0;
+#ifdef _WIN32
+    std::unique_ptr<std::FILE, Closer> file(_wfopen(path.c_str(), L"rb"));
+#else
+    std::unique_ptr<std::FILE, Closer> file(std::fopen(path.c_str(), "rbe"));
+#endif
+    if (!file) throw FileReadError(path, errno);
+    std::setvbuf(file.get(), nullptr, _IONBF, 0);  // One large read needs no stdio buffer.
+    // The size is only a hint (0 for a pipe), and one byte more finds the end of
+    // the file without growing the buffer.
+    std::error_code ignored;
+    const auto hint = std::filesystem::file_size(path, ignored);
+    size_t capacity = ignored ? 1 << 16 : static_cast<size_t>(hint) + 1;
+    FileBytes result{std::make_unique_for_overwrite<char[]>(capacity), 0};
+    for (;;) {
+        const size_t count = std::fread(result.data.get() + result.size, 1, capacity - result.size, file.get());
+        result.size += count;
+        if (result.size < capacity) {
+            if (std::ferror(file.get())) throw FileReadError(path, errno);
+            return result;
+        }
+        capacity *= 2;
+        auto larger = std::make_unique_for_overwrite<char[]>(capacity);
+        std::memcpy(larger.get(), result.data.get(), result.size);
+        result.data = std::move(larger);
+    }
+}
 }
 
 struct ImageCodecCache::Impl {
@@ -297,27 +360,46 @@ struct ImageCodecCache::Impl {
 ImageCodecCache::ImageCodecCache() : impl_(std::make_unique<Impl>()) {}
 ImageCodecCache::~ImageCodecCache() = default;
 void ImageCodecCache::clear() { impl_->contexts.clear(); }
+int ImageCodecCache::lanes(int device) const
+{
+    const auto found = impl_->contexts.find(device);
+    return found == impl_->contexts.end() ? 0 : static_cast<int>(found->second->lanes.size());
+}
 
-std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std::string>& encoded,
+std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<EncodedImage>& sources,
     const std::vector<std::optional<std::array<int, 4>>>& regions, int device, ImageCodecCache& cache)
 {
-    if (encoded.empty()) return {};
-    if (encoded.size() > INT_MAX) throw std::invalid_argument("JPEG batch is too large");
-    if (regions.size() != encoded.size()) throw std::invalid_argument("CUDA JPEG decode needs one region entry per image");
+    if (sources.empty()) return {};
+    if (sources.size() > INT_MAX) throw std::invalid_argument("JPEG batch is too large");
+    if (regions.size() != sources.size()) throw std::invalid_argument("CUDA JPEG decode needs one region entry per image");
     DeviceScope scope(device);
     auto& a = api();
     auto& c = context(cache.impl_->contexts, device);
     auto stream = currentCudaStream(device);
-    const auto options = nelux::TensorOptions().dtype(nelux::kUInt8).device(nelux::Device(nelux::kCUDA, device));
-    struct Image { int width, height; bool gpuHuffman; };
-    std::vector<Image> images;
-    std::vector<std::optional<nelux::Tensor>> result;
-    // Indices of the images each decoder takes.
-    std::vector<size_t> decoupled, batched;
-    for (size_t i = 0; i < encoded.size(); ++i) {
-        const auto& bytes = encoded[i];
-        bool cpuOnly = false;
-        if (!completeJpeg(bytes, cpuOnly))
+    const int count = static_cast<int>(sources.size());
+    const int threads = std::clamp(nelux::getNumThreads(), 1, maxLanes);
+    // A lower thread count gives the memory of the lanes beyond it back.
+    if (c.lanes.size() > static_cast<size_t>(threads)) c.lanes.resize(threads);
+
+    struct Image {
+        FileBytes file;
+        std::string_view bytes;
+        int width = 0, height = 0;        // Of the JPEG.
+        int outWidth = 0, outHeight = 0;  // Of the region.
+        bool cpuOnly = false, gpuHuffman = false;
+        nelux::Tensor whole;  // Holds the image a region is copied out of.
+        std::exception_ptr error;
+    };
+    std::vector<Image> images(sources.size());
+    auto inspect = [&](int i) {
+        auto& image = images[i];
+        image.bytes = sources[i].bytes;
+        if (sources[i].path) {
+            image.file = readFile(*sources[i].path);
+            image.bytes = {image.file.data.get(), image.file.size};
+        }
+        const auto bytes = image.bytes;
+        if (!completeJpeg(bytes, image.cpuOnly))
             throw std::runtime_error("CUDA JPEG decoding requires a complete JPEG bitstream");
         int components, widths[NVJPEG_MAX_COMPONENT], heights[NVJPEG_MAX_COMPONENT];
         nvjpegChromaSubsampling_t subsampling;
@@ -325,7 +407,8 @@ std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std:
             bytes.size(), &components, &subsampling, widths, heights));
         if (widths[0] <= 0 || heights[0] <= 0 || (components != 1 && components != 3))
             throw std::invalid_argument("CUDA JPEG decode requires a grayscale or RGB JPEG");
-        int outWidth = widths[0], outHeight = heights[0];
+        image.width = image.outWidth = widths[0];
+        image.height = image.outHeight = heights[0];
         if (const auto& region = regions[i]) {
             const auto [left, top, width, height] = *region;
             if (left < 0 || top < 0 || width <= 0 || height <= 0 ||
@@ -333,96 +416,141 @@ std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std:
                 throw std::invalid_argument("region (" + std::to_string(left) + ", " + std::to_string(top) + ", " +
                     std::to_string(width) + ", " + std::to_string(height) + ") lies outside the " +
                     std::to_string(widths[0]) + "x" + std::to_string(heights[0]) + " JPEG");
-            outWidth = width;
-            outHeight = height;
+            image.outWidth = width;
+            image.outHeight = height;
         }
         // An unknown subsampling (4:4:1, for one) decodes "successfully" to green.
-        if (cpuOnly || subsampling == NVJPEG_CSS_UNKNOWN) {
-            images.push_back({});
+        image.cpuOnly |= subsampling == NVJPEG_CSS_UNKNOWN;
+        image.gpuHuffman = prefersGpuHuffman(widths[0], heights[0], subsampling, bytes.size());
+    };
+    WorkerPool::run(count, threads, [&](int i) {
+        try { inspect(i); }
+        catch (...) { images[i].error = std::current_exception(); }
+    });
+    // The first bad image is reported, whichever thread met one first.
+    for (const auto& image : images)
+        if (image.error) std::rethrow_exception(image.error);
+
+    // Tensors are allocated here only: torch's allocator ties memory to the
+    // current stream, which is per thread and not the caller's on a pool thread.
+    const auto options = nelux::TensorOptions().dtype(nelux::kUInt8).device(nelux::Device(nelux::kCUDA, device));
+    std::vector<std::optional<nelux::Tensor>> result;
+    // Indices of the images each decoder takes.
+    std::vector<size_t> decoupled, batched;
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto& image = images[i];
+        if (image.cpuOnly) {
             result.push_back(std::nullopt);
             continue;
         }
-        result.push_back(nelux::empty({outHeight, outWidth, 3}, options));
-        images.push_back({widths[0], heights[0], prefersGpuHuffman(widths[0], heights[0], subsampling, bytes.size())});
+        result.push_back(nelux::empty({image.outHeight, image.outWidth, 3}, options));
         // Small whole images keep the batched decoder, which costs them least.
-        (a.decoupled && (regions[i] || images.back().gpuHuffman) ? decoupled : batched).push_back(i);
+        if (a.decoupled && (regions[i] || image.gpuHuffman)) {
+            decoupled.push_back(i);
+            continue;
+        }
+        batched.push_back(i);
+        // Only an nvJPEG without the decoupled API sends a region here: the whole
+        // image is decoded, and the region copied out of it.
+        if (regions[i]) image.whole = nelux::empty({image.height, image.width, 3}, options);
     }
+
+    auto decodeOne = [&](Lane& lane, size_t i) {
+        if (!lane.decoupled) lane.decoupled = std::make_unique<Decoupled>(c.handle);
+        auto& d = *lane.decoupled;
+        const int slot = lane.slot;
+        lane.slot ^= 1;
+        const auto bytes = images[i].bytes;
+        checkJpeg(a.nvjpegJpegStreamParse(c.handle, reinterpret_cast<const unsigned char*>(bytes.data()),
+            bytes.size(), 0, 0, d.streams[slot]));
+        if (const auto& region = regions[i])
+            checkJpeg(a.nvjpegDecodeParamsSetROI(d.params, (*region)[0], (*region)[1], (*region)[2], (*region)[3]));
+        else
+            checkJpeg(a.nvjpegDecodeParamsSetROI(d.params, 0, 0, -1, -1));
+        const bool gpu = d.gpu && images[i].gpuHuffman;
+        auto decoder = gpu ? d.gpu : d.cpu;
+        auto state = gpu ? d.gpuState : d.cpuState;
+        auto decodeHost = [&] {
+            checkJpeg(a.nvjpegStateAttachPinnedBuffer(state, d.pinned[slot]));
+            return a.nvjpegDecodeJpegHost(c.handle, decoder, state, d.params, d.streams[slot]);
+        };
+        nvjpegStatus_t status = decodeHost();
+        if (gpu && gpuHuffmanUnsupported(status)) {
+            decoder = d.cpu;
+            state = d.cpuState;
+            status = decodeHost();
+        }
+        checkJpeg(status);
+        // The previous image's GPU phase must finish with the lane's device
+        // buffer before this transfer may grow it.
+        checkCuda(cudaStreamSynchronize(stream));
+        checkJpeg(a.nvjpegDecodeJpegTransferToDevice(c.handle, decoder, state, d.streams[slot], stream));
+        nvjpegImage_t destination{};
+        destination.channel[0] = result[i]->data_ptr<unsigned char>();
+        destination.pitch[0] = static_cast<size_t>(images[i].outWidth) * 3;
+        checkJpeg(a.nvjpegDecodeJpegDevice(c.handle, decoder, state, &destination, stream));
+    };
+    // Decodes every step-th batched image from the first on.
+    auto decodeBatch = [&](Lane& lane, size_t first, size_t step) {
+        std::vector<const unsigned char*> pointers;
+        std::vector<size_t> lengths;
+        std::vector<nvjpegImage_t> destinations;
+        for (size_t k = first; k < batched.size(); k += step) {
+            const size_t i = batched[k];
+            nvjpegImage_t destination{};
+            destination.channel[0] = (regions[i] ? images[i].whole : *result[i]).data_ptr<unsigned char>();
+            destination.pitch[0] = static_cast<size_t>(images[i].width) * 3;
+            destinations.push_back(destination);
+            pointers.push_back(reinterpret_cast<const unsigned char*>(images[i].bytes.data()));
+            lengths.push_back(images[i].bytes.size());
+        }
+        const int size = static_cast<int>(pointers.size());
+        if (lane.batchSize != size) {
+            // The 1 is a thread count that nvJPEG no longer uses.
+            checkJpeg(a.nvjpegDecodeBatchedInitialize(c.handle, lane.decoder, size, 1, NVJPEG_OUTPUT_RGBI));
+            lane.batchSize = size;
+        }
+        checkJpeg(a.nvjpegDecodeBatched(c.handle, lane.decoder, pointers.data(), lengths.data(),
+                                     destinations.data(), stream));
+        for (size_t k = first, n = 0; k < batched.size(); k += step, ++n) {
+            const size_t i = batched[k];
+            if (!regions[i]) continue;
+            const auto [left, top, width, height] = *regions[i];
+            const size_t pitch = static_cast<size_t>(images[i].width) * 3;
+            checkCuda(cudaMemcpy2DAsync(result[i]->data_ptr<unsigned char>(), static_cast<size_t>(width) * 3,
+                destinations[n].channel[0] + static_cast<size_t>(top) * pitch + static_cast<size_t>(left) * 3,
+                pitch, static_cast<size_t>(width) * 3, height, cudaMemcpyDeviceToDevice, stream));
+        }
+    };
+
+    int64_t largest = 1;
+    for (size_t i : decoupled)
+        largest = std::max(largest, static_cast<int64_t>(images[i].width) * images[i].height);
+    const size_t width = std::min({static_cast<size_t>(threads), batched.size() + decoupled.size(),
+                                   static_cast<size_t>(std::max<int64_t>(1, maxLanePixels / largest))});
+    const size_t batches = std::min(width, batched.size());
     try {
-        if (!decoupled.empty()) {
-            if (!c.decoupled) c.decoupled = std::make_unique<Decoupled>(c.handle);
-            auto& d = *c.decoupled;
-            int slot = 0;
-            for (size_t i : decoupled) {
-                const auto& bytes = encoded[i];
-                checkJpeg(a.nvjpegJpegStreamParse(c.handle, reinterpret_cast<const unsigned char*>(bytes.data()),
-                    bytes.size(), 0, 0, d.streams[slot]));
-                if (const auto& region = regions[i])
-                    checkJpeg(a.nvjpegDecodeParamsSetROI(d.params, (*region)[0], (*region)[1], (*region)[2], (*region)[3]));
-                else
-                    checkJpeg(a.nvjpegDecodeParamsSetROI(d.params, 0, 0, -1, -1));
-                const bool gpu = d.gpu && images[i].gpuHuffman;
-                auto decoder = gpu ? d.gpu : d.cpu;
-                auto state = gpu ? d.gpuState : d.cpuState;
-                auto decodeHost = [&] {
-                    checkJpeg(a.nvjpegStateAttachPinnedBuffer(state, d.pinned[slot]));
-                    return a.nvjpegDecodeJpegHost(c.handle, decoder, state, d.params, d.streams[slot]);
-                };
-                nvjpegStatus_t status = decodeHost();
-                if (gpu && gpuHuffmanUnsupported(status)) {
-                    decoder = d.cpu;
-                    state = d.cpuState;
-                    status = decodeHost();
-                }
-                checkJpeg(status);
-                // The previous image's GPU phase must finish with the shared device
-                // buffer before this transfer may grow it.
-                checkCuda(cudaStreamSynchronize(stream));
-                checkJpeg(a.nvjpegDecodeJpegTransferToDevice(c.handle, decoder, state, d.streams[slot], stream));
-                nvjpegImage_t destination{};
-                destination.channel[0] = result[i]->data_ptr<unsigned char>();
-                destination.pitch[0] = static_cast<size_t>(result[i]->size(1)) * 3;
-                checkJpeg(a.nvjpegDecodeJpegDevice(c.handle, decoder, state, &destination, stream));
-                slot ^= 1;
+        while (c.lanes.size() < width) c.lanes.push_back(std::make_unique<Lane>(c.handle));
+        // Lanes claim work, so one whose thread starts late holds nothing up.
+        std::atomic<size_t> nextBatch{0}, nextImage{0};
+        WorkerPool::run(static_cast<int>(width), static_cast<int>(width), [&](int index) {
+            // Not restored on a pool thread: setting its previous device, 0,
+            // would open a context on a GPU the program may not use.
+            checkCuda(cudaSetDevice(device));
+            auto& lane = *c.lanes[index];
+            bool used = false;
+            for (size_t k; (k = nextBatch.fetch_add(1)) < batches; used = true) {
+                // The state still belongs to the lane's previous batch until that is done.
+                if (used) checkCuda(cudaStreamSynchronize(stream));
+                decodeBatch(lane, k, batches);
             }
-        }
-        if (!batched.empty()) {
-            // Only an nvJPEG without the decoupled API sends a region here: the whole
-            // image is decoded, and the region copied out of it below.
-            std::vector<nelux::Tensor> whole(batched.size());
-            std::vector<const unsigned char*> pointers;
-            std::vector<size_t> lengths;
-            std::vector<nvjpegImage_t> destinations;
-            for (size_t k = 0; k < batched.size(); ++k) {
-                const size_t i = batched[k];
-                if (regions[i]) whole[k] = nelux::empty({images[i].height, images[i].width, 3}, options);
-                nvjpegImage_t destination{};
-                destination.channel[0] = (regions[i] ? whole[k] : *result[i]).data_ptr<unsigned char>();
-                destination.pitch[0] = static_cast<size_t>(images[i].width) * 3;
-                destinations.push_back(destination);
-                pointers.push_back(reinterpret_cast<const unsigned char*>(encoded[i].data()));
-                lengths.push_back(encoded[i].size());
-            }
-            if (c.batchSize != static_cast<int>(batched.size())) {
-                checkJpeg(a.nvjpegDecodeBatchedInitialize(c.handle, c.decoder,
-                    static_cast<int>(batched.size()), 1, NVJPEG_OUTPUT_RGBI));
-                c.batchSize = static_cast<int>(batched.size());
-            }
-            checkJpeg(a.nvjpegDecodeBatched(c.handle, c.decoder, pointers.data(), lengths.data(),
-                                         destinations.data(), stream));
-            for (size_t k = 0; k < batched.size(); ++k) {
-                const size_t i = batched[k];
-                if (!regions[i]) continue;
-                const auto [left, top, width, height] = *regions[i];
-                const size_t pitch = static_cast<size_t>(images[i].width) * 3;
-                checkCuda(cudaMemcpy2DAsync(result[i]->data_ptr<unsigned char>(), static_cast<size_t>(width) * 3,
-                    destinations[k].channel[0] + static_cast<size_t>(top) * pitch + static_cast<size_t>(left) * 3,
-                    pitch, static_cast<size_t>(width) * 3, height, cudaMemcpyDeviceToDevice, stream));
-            }
-        }
+            for (size_t k; (k = nextImage.fetch_add(1)) < decoupled.size();)
+                decodeOne(lane, decoupled[k]);
+        });
         checkCuda(cudaStreamSynchronize(stream));
     } catch (...) {
         cudaStreamSynchronize(stream);
-        c.batchSize = 0;
+        for (auto& lane : c.lanes) lane->batchSize = 0;
         throw;
     }
     return result;
@@ -477,7 +605,8 @@ struct ImageCodecCache::Impl {};
 ImageCodecCache::ImageCodecCache() : impl_(std::make_unique<Impl>()) {}
 ImageCodecCache::~ImageCodecCache() = default;
 void ImageCodecCache::clear() {}
-std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<std::string>&,
+int ImageCodecCache::lanes(int) const { return 0; }
+std::vector<std::optional<nelux::Tensor>> decodeJpegsCUDA(const std::vector<EncodedImage>&,
     const std::vector<std::optional<std::array<int, 4>>>&, int, ImageCodecCache&) {
     throw std::runtime_error("CUDA JPEG decoding requires a CUDA-enabled Nelux build");
 }

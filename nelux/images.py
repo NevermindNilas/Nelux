@@ -2,6 +2,7 @@
 import operator
 import atexit
 import os
+from pathlib import Path
 from threading import local
 import torch
 from . import _nelux
@@ -84,6 +85,8 @@ def decode_images(sources, *, device="cpu", dimension_order="HWC", color_format=
     CUDA JPEG decodes only that region; on the CPU the image is decoded whole
     and the region copied out. JPEGs whose colours nvJPEG cannot decode (RGB or
     limited-range samples, 4:4:1 subsampling) are decoded on the CPU and uploaded.
+
+    A CUDA batch is decoded on up to ``torch.get_num_threads()`` threads, at most 8.
     """
     if dimension_order not in ("HWC", "CHW"):
         raise ValueError("dimension_order must be 'HWC' or 'CHW'")
@@ -98,11 +101,15 @@ def decode_images(sources, *, device="cpu", dimension_order="HWC", color_format=
         if color_format != "rgb":
             raise ValueError("CUDA JPEG output supports color_format='rgb'")
         index = torch.cuda.current_device() if target.index is None else target.index
-        encoded = [read_encoded_source(s) for s in sources]
+        # Regular files are read by the decoder's threads, straight into its input
+        # buffers. Anything else is read here, once: a pipe cannot be read again for
+        # the CPU decoder below, and a bad path raises Python's own error.
+        encoded = [Path(s) if isinstance(s, (str, os.PathLike)) and os.path.isfile(s) else read_encoded_source(s)
+                   for s in sources]
         images = _nelux._decode_jpegs_cuda(encoded, regions, index, _image_cache())
         # None marks a JPEG whose colours nvJPEG cannot decode (RGB or limited-range
         # samples, 4:4:1): decode it on the CPU and upload it.
-        images = [_decode_jpeg_on_cpu(source, crop).to(torch.device("cuda", index))
+        images = [_decode_jpeg_on_cpu(read_encoded_source(source), crop).to(torch.device("cuda", index))
                   if image is None else image
                   for image, source, crop in zip(images, encoded, regions)]
         return [image.permute(2, 0, 1) for image in images] if dimension_order == "CHW" else images
